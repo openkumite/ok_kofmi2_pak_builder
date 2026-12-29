@@ -1,6 +1,13 @@
-//! One arena and up to two fighters, resident only while used. Fighters are skinned here, four bones a vertex; each of
+//! One arena and up to four fighters, resident only while used. Fighters are skinned here, four bones a vertex; each of
 //! their meshes has a skeleton of its own.
-use crate::{Catalog, Page, Session, cloth::Cloth, fight::Action, glb::Info, moves::Costume, ui::Art};
+use crate::{
+    Catalog, Page, Session,
+    cloth::Cloth,
+    fight::{Action, Fight},
+    glb::Info,
+    moves::Costume,
+    ui::Art,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
 use kumite_assets::console::formats::gltf_model::{self as model, Clip, ModelData, Track};
@@ -11,7 +18,7 @@ use kumite_sdk::{
 
 const PER_SLOT: u32 = 4096;
 /// The soft spot that hits and projectiles are drawn with.
-const GLOW: u32 = 3 * PER_SLOT;
+const GLOW: u32 = 5 * PER_SLOT;
 
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
@@ -352,7 +359,9 @@ fn spots(s: &mut Scene, list: &[(Vec3, f32, [f32; 3])]) {
 
 #[derive(Default)]
 pub struct View {
-    slots: [Option<Model>; 3],
+    slots: [Option<Model>; 5],
+    /// Where the camera looks, from how far, how wide and how steeply, while it follows more than two.
+    wide: Option<[f32; 5]>,
 }
 impl View {
     fn arena(&mut self, file: &str, loops: &[String]) -> Result<&mut Model> {
@@ -369,6 +378,43 @@ impl View {
         }
         entry.as_mut().context("Missing model")
     }
+    /// Holds everybody who is still in the match in the picture; it moves softly. Returns the corners of where they are.
+    fn follow(&mut self, s: &mut Scene, f: &Fight, aspect: f32) -> [[f32; 3]; 2] {
+        let there: Vec<Vec2> = f.players.iter().filter(|p| p.alive()).map(|p| p.pos).collect();
+        let low = there.iter().copied().reduce(Vec2::min).unwrap_or_default();
+        let high = there.iter().copied().reduce(Vec2::max).unwrap_or_default();
+        let mid = (low + high) * 0.5;
+        let away = f.line.perp();
+        // from the near wall, or closer when they are close together
+        let spread = there.iter().map(|p| p.distance(mid)).fold(0., f32::max);
+        let d = (spread * 1.7 + 3.2).max(4.4);
+        let eye = (mid + away * d).clamp_length_max(7.3);
+        let ahead = (mid - eye).normalize_or(-away);
+        let half = there.iter().map(|&p| {
+            let depth = (p - eye).dot(ahead).max(1.);
+            ((p - eye).perp_dot(ahead).abs() + 0.75) / depth
+        });
+        // heads below the bars, feet above the lower edge
+        let up = 1.9 + 0.12 * d;
+        let (mut top, mut bottom) = (f32::MIN, f32::MAX);
+        for p in f.players.iter().filter(|p| p.alive()) {
+            let depth = (p.pos - eye).dot(ahead).max(1.);
+            top = top.max((p.height + 2.2 - up) / depth);
+            bottom = bottom.min(-up / depth);
+        }
+        let wide = (half.fold(0., f32::max) / aspect).max((top - bottom) / 1.45).clamp(0.3, 0.75);
+        let aim = [mid.x, mid.y, d, wide, top - 0.52 * wide];
+        let now =
+            self.wide.filter(|_| f.ticks > 1).map_or(aim, |w| std::array::from_fn(|k| w[k] + (aim[k] - w[k]) * 0.08));
+        self.wide = Some(now);
+        let mid = Vec2::new(now[0], now[1]);
+        let eye = (mid + away * now[2]).clamp_length_max(7.3);
+        let up = 1.9 + 0.12 * now[2];
+        s.fov = 2. * now[3].atan();
+        s.eye = [eye.x, up, eye.y];
+        s.target = [mid.x, up + now[4] * eye.distance(mid), mid.y];
+        [[low.x, 0., low.y], [high.x, 0., high.y]]
+    }
     pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
         s.clip = [0.08, 1500.];
@@ -380,34 +426,43 @@ impl View {
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
         if matches!(g.page, Page::Select(_)) {
             s.meshes.push(WALL);
-        } else if !matches!(g.page, Page::Menu | Page::Clear) {
-            let arena = &data.arenas[g.arena];
+        } else if !matches!(g.page, Page::Menu | Page::Clear | Page::Party) {
+            let arena = &data.arenas[g.stage()];
             self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops)?;
         }
         let mut points = [[0.; 3]; 2];
         let mut lights = vec![];
         if let Some(f) = &g.game {
-            let [a, b] = [&f.players[0], &f.players[1]];
-            let mid = (a.pos + b.pos) * 0.5;
-            let distance = a.pos.distance(b.pos);
-            let d = ((distance + 2.1) / (aspect * 0.62)).max(3.7);
-            // the walls are 7.4 m away at the nearest; from there the picture is wider instead
-            let eye = (mid + f.line.perp() * d).clamp_length_max(7.3);
-            s.fov = 2. * (0.31f32.tan() * d / eye.distance(mid).max(2.)).atan();
-            let high = (a.height + b.height) * 0.28;
-            s.eye = [eye.x, 1.2 + 0.1 * (d - 3.7) + high, eye.y];
-            s.target = [mid.x, 1.02 + high, mid.y];
+            if let [a, b] = &f.players[..] {
+                let mid = (a.pos + b.pos) * 0.5;
+                let distance = a.pos.distance(b.pos);
+                let d = ((distance + 2.1) / (aspect * 0.62)).max(3.7);
+                // the walls are 7.4 m away at the nearest; from there the picture is wider instead
+                let eye = (mid + f.line.perp() * d).clamp_length_max(7.3);
+                s.fov = 2. * (0.31f32.tan() * d / eye.distance(mid).max(2.)).atan();
+                let high = (a.height + b.height) * 0.28;
+                s.eye = [eye.x, 1.2 + 0.1 * (d - 3.7) + high, eye.y];
+                s.target = [mid.x, 1.02 + high, mid.y];
+                points = [[a.pos.x, 0., a.pos.y], [b.pos.x, 0., b.pos.y]];
+            } else {
+                points = self.follow(&mut s, f, aspect);
+            }
+            // the places of a larger match before this one
+            for (i, slot) in self.slots.iter_mut().enumerate().skip(1) {
+                if i > f.players.len() {
+                    *slot = None;
+                }
+            }
             for (i, p) in f.players.iter().enumerate() {
-                let c = data.model(g.picks[i]);
+                let c = data.model(g.pick(i));
                 let won = p.action == Action::Win;
                 let clip = if won { "select".into() } else { format!("motion_{:03}", p.motion) };
                 let pos = Vec3::new(p.pos.x, p.height, p.pos.y);
                 self.fighter(i + 1, c)?.act(&mut s, &clip, u32::from(p.frame), p.looped(), pos, p.face)?;
-                points[i] = [p.pos.x, 0., p.pos.y];
             }
             for shot in &f.shots {
                 let at = Vec3::new(shot.pos.x, 1.05, shot.pos.y);
-                let color = if shot.owner == 0 { [1., 0.5, 0.16] } else { [0.25, 0.55, 1.] };
+                let color = [[1., 0.5, 0.16], [0.25, 0.55, 1.], [0.3, 1., 0.35], [1., 0.35, 0.8]][shot.owner % 4];
                 let beat = 1. + 0.12 * (f32::from(shot.age) * 0.9).sin();
                 lights.push((at, shot.size() * 1.5 * beat, color));
                 lights.push((at, shot.size() * 0.7, [0.9; 3]));

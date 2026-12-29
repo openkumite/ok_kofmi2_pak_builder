@@ -1,18 +1,35 @@
-//! Local matches with the disc's own moves, and a motion gallery.
+//! Matches with the disc's own moves, here and between computers, and a motion gallery.
 mod cloth;
 mod fight;
 mod glb;
 mod moves;
+mod party;
 mod ui;
 mod view;
 
 use anyhow::{Context, Result, ensure};
 use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
+use party::{News, Party, Rule, Way};
 use serde::Deserialize;
 
-/// Of the menu's lines (ui.rs has their pictures); the fifth is the gallery of motions.
-const MODES: [Mode; 4] = [Mode::Arcade, Mode::Solo, Mode::Versus, Mode::Practice];
+/// The menu's lines (ui.rs has their pictures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    One(Mode),
+    Many(Way, Rule),
+    Gallery,
+}
+const MENU: [Line; 8] = [
+    Line::One(Mode::Arcade),
+    Line::One(Mode::Solo),
+    Line::One(Mode::Versus),
+    Line::Many(Way::Here, Rule::Free),
+    Line::Many(Way::Here, Rule::Teams),
+    Line::Many(Way::Host, Rule::Free),
+    Line::One(Mode::Practice),
+    Line::Gallery,
+];
 /// The menu shows a fight between computers after so many ticks.
 const IDLE: u32 = 60 * 40;
 const LADDER: usize = 8;
@@ -105,6 +122,8 @@ enum Page {
     Gallery,
     Battle,
     Clear,
+    /// The setup and the choice of a match of up to four.
+    Party,
 }
 struct Session {
     page: Page,
@@ -113,6 +132,7 @@ struct Session {
     arena: usize,
     bout: usize,
     game: Option<Fight>,
+    party: Party,
     time: u32,
     clip: usize,
     paused: bool,
@@ -120,11 +140,35 @@ struct Session {
     zoom: f32,
     track: Option<String>,
 }
+/// An arena's name; the time of day is a part of it.
+fn place(id: &str) -> String {
+    const NAMES: [&str; 16] = [
+        "WAR MEMORIAL",
+        "TOWER FESTIVAL",
+        "TEMPLE OF RUINS",
+        "FLEUR-DE-LIS",
+        "CATACOMB",
+        "KYOKUGEN DOJO",
+        "HUNTING CAVE",
+        "SACRED GARDEN",
+        "GRAND MOSQUE",
+        "DRAGON'S LAIR",
+        "NEOGEO LAND",
+        "CYBER SPACE",
+        "EMPEROR'S COURT",
+        "MIZUKI",
+        "INFERNAL GATE",
+        "ESAKA",
+    ];
+    let n: usize = id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let name = NAMES.get(n.wrapping_sub(1)).map_or_else(|| format!("STAGE {n}"), |n| (*n).to_owned());
+    if id.ends_with('b') { format!("{name}  2") } else { name }
+}
 fn cycle(n: usize, delta: isize, len: usize) -> usize {
     (n as isize + delta).rem_euclid(len as isize) as usize
 }
-impl Default for Session {
-    fn default() -> Self {
+impl Session {
+    fn new(arenas: usize) -> Self {
         Self {
             page: Page::Menu,
             cursor: 0,
@@ -132,6 +176,7 @@ impl Default for Session {
             arena: 0,
             bout: 0,
             game: None,
+            party: Party::new(arenas),
             time: 0,
             clip: 0,
             paused: false,
@@ -152,6 +197,17 @@ fn cue(who: Option<usize>, id: u16, volume: f32) {
 }
 
 impl Session {
+    fn crowd(&self) -> bool {
+        self.game.as_ref().is_some_and(|f| f.mode == Mode::Party)
+    }
+    /// The arena of the match.
+    fn stage(&self) -> usize {
+        if self.crowd() { self.party.setup.arena } else { self.arena }
+    }
+    /// Who plays at place `i`.
+    fn pick(&self, i: usize) -> Pick {
+        if self.crowd() { self.party.picks[i] } else { self.picks[i] }
+    }
     fn go(&mut self, page: Page) {
         self.page = page;
         self.time = 0;
@@ -167,11 +223,11 @@ impl Session {
     fn music(&mut self, data: &Catalog) {
         let name = match self.page {
             Page::Menu => "MainMenu".into(),
-            Page::Select(_) => "PlayerSelect".into(),
+            Page::Select(_) | Page::Party => "PlayerSelect".into(),
             Page::Clear => "EndingTypeA".into(),
             // both times of day of an arena share its song; the later places have none of their own
             _ => {
-                let n: usize = data.arenas[self.arena].id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(1);
+                let n: usize = data.arenas[self.stage()].id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(1);
                 format!("Stage{:02}", (n - 1) % 16 + 1)
             }
         };
@@ -201,7 +257,47 @@ impl Session {
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
+    fn begin_party(&mut self, data: &Catalog) {
+        let s = self.party.setup;
+        let ids: Vec<_> = self.party.picks[..s.fighters].iter().map(|p| p.id).collect();
+        let mut fight = Fight::among(&data.fighters, Mode::Party, &ids, s.rule == Rule::Teams);
+        (fight.humans, fight.seed) = (s.humans, s.seed);
+        self.go(Page::Battle);
+        self.game = Some(fight);
+        sdk::share_keyboard(!self.party.online() && s.humans > 1);
+    }
+    /// The pages before a match of up to four, and the match itself, whose pads may come from other computers.
+    fn party(&mut self, data: &Catalog, input: &Input) {
+        self.time = self.time.wrapping_add(1);
+        let Some(f) = &self.game else {
+            match self.party.tick(input) {
+                News::None => {
+                    sdk::share_keyboard(!self.party.online() && self.party.setup.humans > 1);
+                }
+                News::Begin => self.begin_party(data),
+                News::Leave => self.go(Page::Menu),
+            }
+            return;
+        };
+        let over = matches!(f.phase, fight::Phase::Result(n) if n >= 45) && f.finished();
+        if let Some(input) = self.party.match_input(input, (f.hash(), over)) {
+            self.battle(data, &input);
+        }
+        if self.party.phase == party::Phase::Setup && self.page == Page::Battle {
+            self.go(Page::Party);
+        }
+    }
     fn tick(&mut self, data: &Catalog, input: &Input) {
+        if self.page == Page::Party || self.crowd() {
+            self.party(data, input);
+        } else if self.game.is_some() {
+            self.battle(data, input);
+        } else {
+            self.pages(data, input);
+        }
+        self.music(data);
+    }
+    fn battle(&mut self, data: &Catalog, input: &Input) {
         if let Some(f) = self.game.as_mut() {
             let was = f.paused;
             let event = f.tick(&data.fighters, input);
@@ -212,10 +308,18 @@ impl Session {
                 sdk::duck(f.paused);
                 sdk::release_keys();
             }
+            let mode = f.mode;
             match event {
+                Event::Leave if mode == Mode::Party => {
+                    self.party.close("");
+                    self.go(Page::Party);
+                }
                 Event::Leave => self.go(Page::Menu),
+                Event::Continue if mode == Mode::Party => {
+                    self.party.select();
+                    self.go(Page::Party);
+                }
                 Event::Continue => {
-                    let mode = f.mode;
                     if mode == Mode::Arcade && f.wins[0] == 2 {
                         self.bout += 1;
                     }
@@ -225,26 +329,32 @@ impl Session {
                         self.start(data, mode);
                     }
                 }
-                Event::Hit(side) => sdk::rumble(side as u8, 0.35, 0.35),
+                // in a room the only pad here is the first
+                Event::Hit(who) if self.crowd() && self.party.online() => {
+                    if who == self.party.seat {
+                        sdk::rumble(0, 0.35, 0.35);
+                    }
+                }
+                Event::Hit(who) => sdk::rumble(who as u8, 0.35, 0.35),
                 Event::Finish(_) | Event::None => {}
             }
-        } else {
-            if self.page == Page::Gallery {
-                let held = |b| f32::from(u8::from(input.pads.iter().any(|p| p & b != 0)));
-                self.yaw += (held(button::RIGHT) - held(button::LEFT)) * 0.045;
-                self.zoom = (self.zoom + (held(button::DOWN) - held(button::UP)) * 0.06).clamp(1.6, 9.);
-                self.paused |= input.blurred;
-            }
-            if !self.paused {
-                self.time = self.time.wrapping_add(1);
-            }
-            if let Some(&(_, key)) = input.keys.first() {
-                self.press(data, key);
-            } else if self.page == Page::Menu && self.time > IDLE {
-                self.start(data, Mode::Demo);
-            }
         }
-        self.music(data);
+    }
+    fn pages(&mut self, data: &Catalog, input: &Input) {
+        if self.page == Page::Gallery {
+            let held = |b| f32::from(u8::from(input.pads.iter().any(|p| p & b != 0)));
+            self.yaw += (held(button::RIGHT) - held(button::LEFT)) * 0.045;
+            self.zoom = (self.zoom + (held(button::DOWN) - held(button::UP)) * 0.06).clamp(1.6, 9.);
+            self.paused |= input.blurred;
+        }
+        if !self.paused {
+            self.time = self.time.wrapping_add(1);
+        }
+        if let Some(&(_, key)) = input.keys.first() {
+            self.press(data, key);
+        } else if self.page == Page::Menu && self.time > IDLE {
+            self.start(data, Mode::Demo);
+        }
     }
     fn press(&mut self, data: &Catalog, key: Key) {
         let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
@@ -252,13 +362,18 @@ impl Session {
         match self.page {
             Page::Menu => match key {
                 Key::Up | Key::Down | Key::Left | Key::Right => {
-                    self.cursor = cycle(self.cursor, delta, MODES.len() + 1);
+                    self.cursor = cycle(self.cursor, delta, MENU.len());
                     self.time = 0;
                 }
                 Key::Back => sdk::exit(""),
                 _ if confirm => {
                     self.bout = 0;
-                    self.go(Page::Select(0));
+                    if let Line::Many(way, rule) = MENU[self.cursor] {
+                        self.party.open(way, rule);
+                        self.go(Page::Party);
+                    } else {
+                        self.go(Page::Select(0));
+                    }
                 }
                 _ => {}
             },
@@ -274,12 +389,12 @@ impl Session {
                     self.time = 0;
                 }
                 Key::Back => self.go(if side == 0 { Page::Menu } else { Page::Select(0) }),
-                _ if confirm => match (self.cursor, side) {
-                    (4, _) => {
+                _ if confirm => match (MENU[self.cursor], side) {
+                    (Line::Gallery, _) => {
                         self.clip = 0;
                         self.go(Page::Gallery);
                     }
-                    (0, _) => self.start(data, Mode::Arcade),
+                    (Line::One(Mode::Arcade), _) => self.start(data, Mode::Arcade),
                     (_, 0) => self.go(Page::Select(1)),
                     _ => self.go(Page::Stage),
                 },
@@ -290,7 +405,11 @@ impl Session {
                     self.arena = cycle(self.arena, delta, data.arenas.len())
                 }
                 Key::Back | Key::Button(0 | 1) => self.go(Page::Select(1)),
-                _ if confirm => self.start(data, MODES[self.cursor]),
+                _ if confirm => {
+                    if let Line::One(mode) = MENU[self.cursor] {
+                        self.start(data, mode);
+                    }
+                }
                 _ => {}
             },
             Page::Gallery => match key {
@@ -305,7 +424,7 @@ impl Session {
                 _ => {}
             },
             Page::Clear => self.go(Page::Menu),
-            Page::Battle => {}
+            Page::Battle | Page::Party => {}
         }
     }
 }
@@ -319,14 +438,14 @@ impl Player {
     fn open() -> Result<Self> {
         let mut data = Catalog::load()?;
         data.art = view::pictures(&data)?;
-        let mut session = Session::default();
+        let mut session = Session::new(data.arenas.len());
         session.go(Page::Menu);
         session.music(&data);
         Ok(Self { data, session, view: Default::default() })
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
-        self.view.draw(&self.data, &self.session, size[0] / size[1].max(1.))?;
-        sdk::draw(ui::draw(&self.data, &self.session, size));
+        let scene = self.view.draw(&self.data, &self.session, size[0] / size[1].max(1.))?;
+        sdk::draw(ui::draw(&self.data, &self.session, &scene, size));
         Ok(())
     }
 }
