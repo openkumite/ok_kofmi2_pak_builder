@@ -43,8 +43,8 @@ two can share a keyboard.
 
 Each fighter faces the nearest opponent and changes to another one between moves. Blows hit every opponent they reach, not
 a partner. After six hits nobody can go on with a combo until the one who was hit is up again. The last side standing wins
-the round, and two rounds the match. The disc has only matches of two at a time, so these rules, the camera and the display
-are this pak's own.
+the round, and two rounds the match. The disc has only matches of two at a time, so these rules and the camera are this pak's
+own; the bars, the gauges and the letters are the disc's.
 
 Up to four devices can play in a room. They meet through a [matchbox](https://github.com/johanhelsing/matchbox) server,
 which one of you has to run:

@@ -75,6 +75,8 @@ struct Part {
     points: Vec<Point>,
     vertices: Vec<Vertex>,
     skin: Option<usize>,
+    /// The middle and the reach of a mesh that moves without a skeleton.
+    ball: Option<(Vec3, f32)>,
     /// Back from where the loader put a mesh without a skeleton.
     local: Mat4,
 }
@@ -255,8 +257,14 @@ impl Model {
             let points = if moves { Part::points(&m.vertices[lo..=hi], bones)? } else { vec![] };
             let local =
                 if skin.is_none() && rest[node].determinant() != 0. { rest[node].inverse() } else { Mat4::IDENTITY };
+            let places = || m.vertices[lo..=hi].iter().map(|v| Vec3::from(v.pos));
+            let ball = (moves && skin.is_none()).then(|| {
+                let low = places().reduce(Vec3::min).unwrap_or_default();
+                let mid = (low + places().reduce(Vec3::max).unwrap_or_default()) * 0.5;
+                (mid, places().map(|v| v.distance(mid)).fold(0., f32::max))
+            });
             lists.push(indices);
-            this.parts.push(Part { id, node, surface, points, vertices, skin, local });
+            this.parts.push(Part { id, node, surface, points, vertices, skin, ball, local });
         }
         if !actor {
             this.clear_ring(loops, &lists)?;
@@ -325,7 +333,9 @@ impl Model {
     }
 
     fn globals<'a>(&self, clips: impl Iterator<Item = (&'a Clip, f32)>) -> Vec<Mat4> {
-        let mut nodes = self.data.nodes.clone();
+        // (without their names, which take longer to copy than all else)
+        let bare = |n: &model::Node| model::Node { name: String::new(), ..*n };
+        let mut nodes: Vec<_> = self.data.nodes.iter().map(bare).collect();
         for (clip, t) in clips {
             for ch in &clip.channels {
                 let (a, b, f) = model::sample_index(&ch.times, t);
@@ -340,11 +350,11 @@ impl Model {
         model::rest_globals(&nodes)
     }
 
-    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&str) -> bool) -> Result<()> {
+    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&Part, &str) -> bool) -> Result<()> {
         let palettes = self.palettes(globals);
         let m = &self.data;
         for p in &mut self.parts {
-            if !shown(&m.nodes[p.node].name) {
+            if !shown(p, &m.nodes[p.node].name) {
                 continue;
             }
             if !p.points.is_empty() {
@@ -370,18 +380,44 @@ impl Model {
             * Mat4::from_translation(Vec3::new(-hips.x, 0., -hips.z));
         globals.iter_mut().for_each(|g| *g = place * *g);
         self.cloth.swing(&self.data.nodes, &mut globals, s.tick);
-        self.move_parts(&globals, s, |name| {
+        self.move_parts(&globals, s, |_, name| {
             let name = name.trim_end_matches("Shape");
             let held = name.ends_with("bi_boR") || name.ends_with("lk_armsR");
             if name.starts_with("staff_") { free } else { !(held && free) }
         })
     }
 
-    fn arena(&mut self, s: &mut Scene, clips: &[String]) -> Result<()> {
+    fn arena(&mut self, s: &mut Scene, clips: &[String], view: &Eye) -> Result<()> {
         let seconds = s.tick as f32 / 60.;
         let on = clips.iter().filter_map(|n| self.data.clips.get(n)).map(|c| (c, seconds % c.duration.max(1. / 60.)));
         let globals = self.globals(on);
-        self.move_parts(&globals, s, |_| true)
+        // what moves (plants, flags) costs time even where nobody looks
+        self.move_parts(&globals, s, |p, _| p.ball.is_none_or(|b| view.sees(globals[p.node] * p.local, b)))
+    }
+}
+
+/// What the camera sees.
+struct Eye {
+    at: Vec3,
+    axes: [Vec3; 3],
+    /// Of half the picture's width and height, at a distance of one.
+    half: [f32; 2],
+}
+impl Eye {
+    fn new(s: &Scene, aspect: f32) -> Self {
+        let at = Vec3::from(s.eye);
+        let ahead = (Vec3::from(s.target) - at).normalize_or(Vec3::Z);
+        let side = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+        let high = (s.fov * 0.5).tan();
+        Self { at, axes: [side, side.cross(ahead), ahead], half: [high * aspect, high] }
+    }
+    fn sees(&self, place: Mat4, (mid, reach): (Vec3, f32)) -> bool {
+        let v = place.transform_point3(mid) - self.at;
+        let grown = [place.x_axis, place.y_axis, place.z_axis].map(|a| a.truncate().length());
+        let reach = reach * grown.into_iter().fold(0., f32::max);
+        let [x, y, z] = self.axes.map(|a| v.dot(a));
+        let within = |a: f32, half: f32| a.abs() - z * half <= reach * (1. + half * half).sqrt();
+        z > -reach && within(x, self.half[0]) && within(y, self.half[1])
     }
 }
 
@@ -500,9 +536,6 @@ impl View {
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
         if matches!(g.page, Page::Select(_)) {
             s.meshes.push(WALL);
-        } else if !matches!(g.page, Page::Menu | Page::Clear | Page::Party) {
-            let arena = &data.arenas[g.stage()];
-            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops)?;
         }
         let mut points = [[0.; 3]; 2];
         let mut lights = vec![];
@@ -566,11 +599,35 @@ impl View {
             let yaw = g.time as f32 * 0.003;
             s.eye = [4.5 * yaw.sin(), 1.5, 4.5 * yaw.cos()];
         }
+        if !matches!(g.page, Page::Select(_) | Page::Menu | Page::Clear | Page::Party) {
+            let arena = &data.arenas[g.stage()];
+            let view = Eye::new(&s, aspect);
+            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops, &view)?;
+        }
         spots(&mut s, &lights);
         if matches!(g.page, Page::Battle | Page::Gallery) {
             s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.5, around: points });
         }
         scene::show(Some(s.clone()));
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_eye_sees_what_is_before_it() {
+        let mut s = Scene::new([0., 1., 5.], [0., 1., 0.], 0.6);
+        s.fov = 0.6;
+        let eye = Eye::new(&s, 1.6);
+        let sees = |x, y, z, reach| eye.sees(Mat4::from_translation(Vec3::new(x, y, z)), (Vec3::ZERO, reach));
+        assert!(sees(0., 1., 0., 0.1) && sees(2., 1., 0., 0.1) && sees(0., 2., 0., 0.1));
+        assert!(!sees(0., 1., 9., 1.) && !sees(4., 1., 0., 0.5) && !sees(0., 4., 0., 0.5));
+        // parts of it are in the picture
+        assert!(sees(4., 1., 0., 2.) && sees(0., 1., 6., 3.));
+        let large = Mat4::from_translation(Vec3::new(4., 1., 0.)) * Mat4::from_scale(Vec3::splat(4.));
+        assert!(eye.sees(large, (Vec3::ZERO, 0.5)));
     }
 }
