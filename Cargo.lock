@@ -548,6 +548,7 @@ dependencies = [
  "kumite_assets",
  "kumite_pak",
  "kumite_sdk",
+ "ok_pak_common",
  "postcard",
  "serde",
  "serde_json",
@@ -751,7 +752,6 @@ dependencies = [
 [[package]]
 name = "ok_kofmi2_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_kofmi2_converter?branch=main#81db41493f90279386657e3f8ea632197ce3d87c"
 dependencies = [
  "anyhow",
  "ok_converter_common",

@@ -1,13 +1,18 @@
 //! Matches with the disc's own moves, here and between computers, and a motion gallery.
+#![cfg_attr(not(feature = "game"), allow(dead_code))]
+pub mod body;
 mod cloth;
-mod fight;
+pub mod fight;
+pub mod fx;
 mod glb;
-mod moves;
+pub mod moves;
 mod party;
+mod pose;
+mod shots;
 mod ui;
 mod view;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use party::{News, Party, Rule, Way};
@@ -49,6 +54,8 @@ struct Catalog {
     arenas: Vec<Arena>,
     pictures: Vec<Picture>,
     music: Vec<Song>,
+    #[serde(default)]
+    effects: Effects,
     #[serde(skip)]
     art: ui::Art,
 }
@@ -68,6 +75,10 @@ struct ArenaClip {
     #[serde(default)]
     first: bool,
 }
+#[derive(Default, Deserialize)]
+struct Effects {
+    cells: fx::Cells,
+}
 #[derive(Deserialize)]
 struct Picture {
     name: String,
@@ -83,19 +94,19 @@ struct Song {
 
 impl Catalog {
     fn load() -> Result<Self> {
-        let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
-        let mut data: Self = serde_json::from_slice(&bytes)?;
+        let mut data = Self::parse(&sdk::file("assets/manifest.json").context("Missing converter manifest")?)?;
+        data.fighters.iter_mut().for_each(moves::Fighter::prepare);
+        Ok(data)
+    }
+    /// Without what the fighters' motions go on with ([`moves::Fighter::prepare`]).
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut data: Self = serde_json::from_slice(bytes)?;
         ensure!(
-            data.pack == "kofmi2" && data.format == 2 && data.fighters.len() == FACES.len() && !data.arenas.is_empty(),
+            data.pack == "kofmi2" && data.format == 3 && data.fighters.len() == FACES.len() && !data.arenas.is_empty(),
             "Rebuild this pak from the European disc"
         );
-        for f in &mut data.fighters {
+        for f in &data.fighters {
             ensure!(f.costumes.len() == 2, "{} has {} costumes", f.name, f.costumes.len());
-            for (name, frames) in &f.costumes[0].clips {
-                if let Some(n) = name.strip_prefix("motion_") {
-                    f.motions.entry(n.parse()?).or_default().frames = *frames as u16;
-                }
-            }
         }
         // two scenes of the challenges have walls where the ring would be
         data.arenas.retain(|a| a.id != "st17a" && a.id != "st18a");
@@ -186,12 +197,16 @@ impl Session {
         }
     }
 }
-/// A sound of a fighter's bank, or of the common one.
-fn cue(who: Option<usize>, id: u16, volume: f32) {
-    let bank = who.map_or("com".into(), |n| format!("pl{n:02x}"));
-    let path = format!("assets/kofmi2/sounds/{bank}_{id:02}.flac");
-    // the scripts name some that the English bank leaves empty
+/// A sound as the scripts name it: of a fighter's sets, or from 0x8000 on of the common ones.
+pub(crate) fn sound(who: usize, id: u16) -> String {
+    let bank = if id < 0x8000 { format!("pl{who:02x}") } else { "com".into() };
+    format!("kofmi2/sounds/{bank}_{id:04x}.flac")
+}
+fn cue(&(who, id, volume): &fight::Cue) {
+    let path = format!("assets/{}", sound(who, id));
+    // the first of each set is silence, and some the English bank leaves empty
     if sdk::file_size(&path).is_some() {
+        let volume = volume * 0.6;
         sdk::sound_file(sdk::SoundFile { path: &path, volume, speed: 1., voice: None, loop_at: None });
     }
 }
@@ -301,9 +316,7 @@ impl Session {
         if let Some(f) = self.game.as_mut() {
             let was = f.paused;
             let event = f.tick(&data.fighters, input);
-            for &(who, id) in &f.cues {
-                cue(who, id, 0.6);
-            }
+            f.cues.iter().for_each(cue);
             if was != f.paused {
                 sdk::duck(f.paused);
                 sdk::release_keys();
@@ -440,6 +453,14 @@ impl Player {
         data.art = view::pictures(&data)?;
         let mut session = Session::new(data.arenas.len());
         session.go(Page::Menu);
+        // `--demo A,B,ARENA`: a match of the computer's at once, for a look at two fighters
+        if let Some(n) = sdk::args().iter().skip_while(|a| *a != "--demo").nth(1) {
+            let n: Vec<usize> = n.split(',').filter_map(|n| n.parse().ok()).collect();
+            let [a, b, arena] = n[..] else { bail!("--demo takes three numbers") };
+            ensure!(a.max(b) < data.fighters.len() && arena < data.arenas.len(), "--demo: no such fighter or arena");
+            (session.picks, session.arena) = ([a, b].map(|id| Pick { id, costume: 0 }), arena);
+            session.start(&data, Mode::Demo);
+        }
         session.music(&data);
         Ok(Self { data, session, view: Default::default() })
     }
@@ -475,6 +496,7 @@ impl Game for App {
         }
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

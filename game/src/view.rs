@@ -4,13 +4,15 @@ use crate::{
     Catalog, Page, Session,
     cloth::Cloth,
     fight::{Action, Fight, Player},
+    fx,
     glb::Info,
     moves::Costume,
+    pose,
     ui::Art,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
-use kumite_assets::console::formats::gltf_model::{self as model, Clip, ModelData, Track};
+use kumite_assets::console::formats::gltf_model::{self as model, Clip, ModelData};
 use kumite_sdk::{
     self as sdk,
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
@@ -26,6 +28,8 @@ fn read(file: &str) -> Result<Vec<u8>> {
 
 /// The wall behind the fighters to choose from.
 const WALL: u32 = GLOW + 1;
+/// The effects' pictures, and for each two meshes: what covers and what glows.
+const FX: u32 = GLOW + 16;
 
 pub fn pictures(data: &Catalog) -> Result<Art> {
     let mut art = Art::new();
@@ -47,12 +51,11 @@ pub fn pictures(data: &Catalog) -> Result<Art> {
     };
     let wall = [corner(-1., -1.), corner(1., -1.), corner(1., 1.), corner(-1., 1.)];
     ensure!(scene::mesh(WALL, WALL, Surface::Scenery, false, &wall, &[0, 1, 2, 0, 2, 3]), "Cannot load the wall");
-    let spot = (0..32 * 32).flat_map(|i| {
-        let at = Vec2::new((i % 32) as f32, (i / 32) as f32) / 15.5 - 1.;
-        let light = (1. - at.length()).max(0.).powf(1.6);
-        [255, 255, 255, (light * 255.) as u8].map(|c| if c == 255 { (light * 255.) as u8 } else { c })
-    });
-    ensure!(scene::material(GLOW, [32, 32], Filter::Smooth, &spot.collect::<Vec<_>>()), "Cannot load the glow");
+    for (k, name) in (0..).zip(fx::pictures()) {
+        let file = format!("kofmi2/vfx/{name}.png");
+        let img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+        ensure!(scene::material(FX + k, [img.width(), img.height()], Filter::Smooth, &img), "Cannot load {file}");
+    }
     Ok(art)
 }
 
@@ -298,7 +301,7 @@ impl Model {
         let mut inside: Vec<_> = self.parts.iter().map(|p| self.data.nodes[p.node].name.contains("_st16a")).collect();
         for t in [0., 0.25, 0.5, 0.75] {
             let clips = loops.iter().filter_map(|n| self.data.clips.get(n));
-            let globals = self.globals(clips.map(|c| (c, c.duration * t)));
+            let globals = pose::globals(&self.data.nodes, clips.map(|c| (c, c.duration * t)));
             let palettes = self.palettes(&globals);
             for ((p, list), inside) in self.parts.iter_mut().zip(lists).zip(&mut inside) {
                 // these two are the arena itself, not props
@@ -332,24 +335,6 @@ impl Model {
         Ok(())
     }
 
-    fn globals<'a>(&self, clips: impl Iterator<Item = (&'a Clip, f32)>) -> Vec<Mat4> {
-        // (without their names, which take longer to copy than all else)
-        let bare = |n: &model::Node| model::Node { name: String::new(), ..*n };
-        let mut nodes: Vec<_> = self.data.nodes.iter().map(bare).collect();
-        for (clip, t) in clips {
-            for ch in &clip.channels {
-                let (a, b, f) = model::sample_index(&ch.times, t);
-                let n = &mut nodes[ch.node];
-                match &ch.track {
-                    Track::T(v) => n.t = v[a].lerp(v[b], f),
-                    Track::R(v) => n.r = v[a].slerp(v[b], f),
-                    Track::S(v) => n.s = v[a].lerp(v[b], f),
-                }
-            }
-        }
-        model::rest_globals(&nodes)
-    }
-
     fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&Part, &str) -> bool) -> Result<()> {
         let palettes = self.palettes(globals);
         let m = &self.data;
@@ -366,17 +351,25 @@ impl Model {
         Ok(())
     }
 
-    /// Stands the fighter at `pos`; the fight carries it, so the motion's own way over the floor is taken out.
-    fn act(&mut self, s: &mut Scene, name: &str, frame: u32, looped: bool, pos: Vec3, face: Vec2) -> Result<()> {
+    /// The motion's place `frame` ticks after its start.
+    fn moment(&self, name: &str, frame: u32, looped: bool) -> Result<(&Clip, f32)> {
         let clip = self.data.clips.get(name).with_context(|| format!("Missing {name} in {}", self.file))?;
         let time = frame as f32 / 60.;
-        let t = if looped && clip.duration > 0. { time % clip.duration } else { time.min(clip.duration) };
+        Ok((clip, if looped && clip.duration > 0. { time % clip.duration } else { time.min(clip.duration) }))
+    }
+    /// Stands the fighter at `pos`; the fight carries it, so the motion's own way over the floor is taken out.
+    fn act(&mut self, s: &mut Scene, name: &str, frame: u32, looped: bool, pos: Vec3, face: Vec2) -> Result<()> {
+        let (clip, t) = self.moment(name, frame, looped)?;
         // the staff of Billy and Lilly is either in the hand or free
         let free = clip.channels.iter().any(|c| self.data.nodes[c.node].name.starts_with("staff_"));
-        let mut globals = self.globals([(clip, t)].into_iter());
+        let globals = pose::globals(&self.data.nodes, [(clip, t)].into_iter());
+        self.stand(s, globals, free, pos, face)
+    }
+    fn stand(&mut self, s: &mut Scene, mut globals: Vec<Mat4>, free: bool, pos: Vec3, face: Vec2) -> Result<()> {
         let hips = globals[self.hips].w_axis;
         let place = Mat4::from_translation(pos)
-            * Mat4::from_rotation_y(face.x.atan2(face.y))
+            // the models look along X
+            * Mat4::from_rotation_y((-face.y).atan2(face.x))
             * Mat4::from_translation(Vec3::new(-hips.x, 0., -hips.z));
         globals.iter_mut().for_each(|g| *g = place * *g);
         self.cloth.swing(&self.data.nodes, &mut globals, s.tick);
@@ -390,7 +383,7 @@ impl Model {
     fn arena(&mut self, s: &mut Scene, clips: &[String], view: &Eye) -> Result<()> {
         let seconds = s.tick as f32 / 60.;
         let on = clips.iter().filter_map(|n| self.data.clips.get(n)).map(|c| (c, seconds % c.duration.max(1. / 60.)));
-        let globals = self.globals(on);
+        let globals = pose::globals(&self.data.nodes, on);
         // what moves (plants, flags) costs time even where nobody looks
         self.move_parts(&globals, s, |p, _| p.ball.is_none_or(|b| view.sees(globals[p.node] * p.local, b)))
     }
@@ -421,25 +414,31 @@ impl Eye {
     }
 }
 
-/// Spots of light that look at the eye: place, size, color.
-fn spots(s: &mut Scene, list: &[(Vec3, f32, [f32; 3])]) {
-    let ahead = (Vec3::from(s.target) - Vec3::from(s.eye)).normalize_or(Vec3::Z);
-    let side = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
-    let up = side.cross(ahead);
-    let mut out: Vec<Vertex> = vec![];
-    for &(at, size, [r, g, b]) in list {
-        for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., -1.), (1., 1.), (-1., 1.)] {
-            let pos = (at + (side * x + up * y) * size).into();
-            out.push(Vertex {
-                pos,
-                uv: [(x + 1.) / 2., (y + 1.) / 2.],
-                color: [r, g, b, 1.],
-                material: [1.; 4],
-                normal: [0.; 4],
-            });
+/// The effects' pictures, one mesh for each picture and way of drawing.
+fn effects(s: &mut Scene, quads: &[fx::Quad]) -> Result<()> {
+    let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
+    for (k, name) in (0..).zip(fx::pictures()) {
+        for (glows, surface) in [(false, Surface::Translucent), (true, Surface::Additive)] {
+            let these = quads.iter().filter(|q| q.picture == name && q.glows == glows);
+            let vertices: Vec<_> = these
+                .flat_map(|q| q.corners(eye, target).map(|(pos, uv)| (pos, uv, q.color)))
+                .map(|(pos, uv, color)| Vertex {
+                    pos: pos.into(),
+                    uv,
+                    color,
+                    material: [1.; 4],
+                    normal: [0., 1., 0., 0.],
+                })
+                .collect();
+            if !vertices.is_empty() {
+                let id = FX + 2 * k + u32::from(glows);
+                let all: Vec<_> = (0..vertices.len() as u32).collect();
+                ensure!(scene::mesh(id, FX + k, surface, true, &vertices, &all), "Rejected an effect of {name}");
+                s.meshes.push(id);
+            }
         }
     }
-    s.sparks = (!out.is_empty()).then(|| (GLOW, bytemuck::cast_slice(&out).to_vec()));
+    Ok(())
 }
 
 /// What the shadow's square is drawn around, as small as holds the shadows of all: each pixel in it costs the GPU nine
@@ -538,7 +537,6 @@ impl View {
             s.meshes.push(WALL);
         }
         let mut points = [[0.; 3]; 2];
-        let mut lights = vec![];
         if let Some(f) = &g.game {
             if let [a, b] = &f.players[..] {
                 let mid = (a.pos + b.pos) * 0.5;
@@ -565,25 +563,27 @@ impl View {
                 let won = p.action == Action::Win;
                 let clip = if won { "select".into() } else { format!("motion_{:03}", p.motion) };
                 let pos = Vec3::new(p.pos.x, p.height, p.pos.y);
-                self.fighter(i + 1, c)?.act(&mut s, &clip, u32::from(p.frame), p.looped(), pos, p.face)?;
+                let Some(h) = p.held else {
+                    self.fighter(i + 1, c)?.act(&mut s, &clip, u32::from(p.frame), p.looped(), pos, p.face)?;
+                    continue;
+                };
+                // the motion of who is thrown is in the thrower's file, on bones of either size
+                self.fighter(i + 1, c)?;
+                let lent = data.model(g.pick(h.by));
+                self.fighter(h.by + 1, lent)?;
+                let [Some(own), Some(from)] = [i, h.by].map(|k| self.slots[k + 1].as_ref()) else { continue };
+                let bones = if c.bones.len() == lent.bones.len() { &lent.bones } else { &lent.other };
+                let moment = from.moment(&clip, u32::from(p.frame), false)?;
+                let globals = pose::borrowed((&own.data.nodes, &c.bones), (&from.data.nodes, bones), moment);
+                self.fighter(i + 1, c)?.stand(&mut s, globals, false, pos, h.face)?;
             }
-            for shot in &f.shots {
-                let at = Vec3::new(shot.pos.x, 1.05, shot.pos.y);
-                let color = [[1., 0.5, 0.16], [0.25, 0.55, 1.], [0.3, 1., 0.35], [1., 0.35, 0.8]][shot.owner % 4];
-                let beat = 1. + 0.12 * (f32::from(shot.age) * 0.9).sin();
-                lights.push((at, shot.size() * 1.5 * beat, color));
-                lights.push((at, shot.size() * 0.7, [0.9; 3]));
-                s.flash = Some((at.into(), color));
+            let quads = fx::quads(f, &data.effects.cells);
+            if let Some(q) = quads.iter().rev().find(|q| q.glows) {
+                s.flash = Some(([0.8, 0.5, 0.25].map(|c| c * q.color[3]), q.at.into()));
             }
-            if let Some(h) = f.impact {
-                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.4, 0.7, 0.2] };
-                let left = 1. - f32::from(h.age) / 15.;
-                let at = Vec3::new(h.point.x, h.height, h.point.y);
-                lights.push((at, 0.25 + 0.45 * (1. - left), color.map(|c| c * left)));
-                s.flash = Some((at.into(), color.map(|c| c * left)));
-            }
+            effects(&mut s, &quads)?;
         } else if g.page == Page::Gallery {
-            let (name, _) = &data.model(g.picks[0]).clips[g.clip];
+            let (name, _) = data.model(g.picks[0]).clips[g.clip].about();
             s.eye = [g.zoom * g.yaw.sin(), 1.2, g.zoom * g.yaw.cos()];
             self.fighter(1, data.model(g.picks[0]))?.act(&mut s, name, g.time, true, Vec3::ZERO, Vec2::Y)?;
         } else if let Page::Select(side) = g.page {
@@ -604,7 +604,6 @@ impl View {
             let view = Eye::new(&s, aspect);
             self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops, &view)?;
         }
-        spots(&mut s, &lights);
         if matches!(g.page, Page::Battle | Page::Gallery) {
             s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.5, around: points });
         }

@@ -784,11 +784,11 @@ pub fn draw(data: &Catalog, g: &Session, scene: &Scene, [w, h]: [f32; 2]) -> Vec
         Page::Stage => s.stage(data, g),
         Page::Gallery => {
             let clips = &data.model(g.picks[0]).clips;
-            let (name, frames) = &clips[g.clip];
+            let (name, frames) = clips[g.clip].about();
             s.name(g.picks[0].id, 12., 10., 1.1, false);
             let clip = format!("{name}   {}/{}   {frames}", g.clip + 1, clips.len());
             s.text(20., 58., 0.8, Align::Left, GOLD, &clip);
-            let length = (*frames as u32).max(1);
+            let length = (frames as u32).max(1);
             s.fill([0., 408., s.wide, 4.], [20, 22, 30, 200]);
             s.fill([0., 408., s.wide * (g.time % length) as f32 / length as f32, 4.], GOLD);
             let play = if g.paused { "PLAY" } else { "PAUSE" };

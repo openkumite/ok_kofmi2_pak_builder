@@ -58,6 +58,7 @@ fn name(bone: u32) -> Option<&'static str> {
     })
 }
 
+#[derive(Clone)]
 struct Joint {
     node: usize,
     parent: usize,
@@ -74,7 +75,7 @@ struct Joint {
     turn: Quat,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Cloth {
     joints: Vec<Joint>,
     balls: Vec<(usize, Option<usize>, f32, Vec3)>,
@@ -146,6 +147,11 @@ impl Cloth {
             }
         }
         p
+    }
+
+    /// The whole fighter was moved so far.
+    pub fn shift(&mut self, by: Vec3) {
+        self.joints.iter_mut().for_each(|j| j.pos += by);
     }
 
     /// Turns the bones in `now`, the places of all nodes, after the ticks since the last picture.

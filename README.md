@@ -67,20 +67,25 @@ match for all.
 
 - **From the disc**: each command and its motion; when a move hits, for how much, where, and how it is guarded; how far it
   carries; when the next may start; the staggers, guards and falls; each fighter's life, speed and jumps; what a super
-  costs and a hit gives; how a combo's damage falls and a counter's grows; how hair and clothes hang and swing; the bars,
-  menus, names and announcements; the sounds.
-- **Estimated**: reach, projectiles (drawn as light), the places of the pictures on the screen, the computer's play, and
-  which of the common sounds are for hits and guards. Which commands are grabs is told by their looks, so a counter may pass
-  for one.
-- **Left out**: the other colors, voices, the effects' models, commands of a fighter's special states, two scenes of the
+  costs and a hit gives; how a combo's damage falls and a counter's grows; how hair and clothes hang and swing; how
+  throws move both, and which special moves go on with one; when an effect starts, where it flies and which blows it gives,
+  and its pictures; when a motion makes which sound; the bars, menus, names and announcements.
+- **Estimated**: reach, how large an effect is and which of its fighter's pictures it uses, the places of the pictures on
+  the screen, the computer's play, and which of the common sounds are for hits and guards. Which commands wait for a blow or
+  reach for a hold is told by their motions. A few effects do not say which blows they give: they give those of their move that
+  nothing else uses.
+- **Left out**: the other colors, the effects' models, the trails of limbs, commands of a fighter's special states, two scenes of the
   challenges without a ring, and the loose things in arenas (pillars and walls that break, windmills) that the game's
   program puts in place.
 
 ## The project
 
-- `game/`: the game's logic (rules, menus, picture)
+- `game/`: the game's logic (rules, menus, picture). `game/src/fight/guest.rs` lets
+  [Cross-fight](https://github.com/openkumite/ok_crossfight_pak_builder) host the fighters
 - `build_logic.sh`: builds the logic as WASM into `logic/` (not in git), which goes into the pak
 - `src/`: the pak builder. [ok_kofmi2_converter](https://github.com/openkumite/ok_kofmi2_converter) reads the disc
 
 `sh check.sh` runs every check. With `KOFMI2_DISC` (the disc image), `OK_KOFMI2_PAK` (a pak) and `OPENKUMITE` (the engine's
-program), the tests use them too.
+program), the tests use them too; with `KOFMI2_ASSETS` (the converter's output) they try every special move.
+
+`openkumite kofmi2.pak --demo A,B,ARENA` opens a match of the computer against itself, all three counted from 0.

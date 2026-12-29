@@ -22,13 +22,21 @@ fn fighters() -> Vec<moves::Fighter> {
             {"id":3,"class":8,"after":255,"steps":[[4,0,1],[6,4,0]],"motion":302},
             {"id":4,"class":20,"after":255,"steps":[[2,0,0],[3,0,0],[6,0,0],[2,0,0],[3,0,0],[6,1,0]],"motion":303,"cost":1},
             {"id":5,"class":2,"after":1,"steps":[[5,2,0]],"motion":304}],
+        "blows":[
+            {"guard":0,"part":0,"reaction":255,"of":0,"damage":0,"through":0,"knock":0,"power":0},
+            {"guard":0,"part":0,"reaction":1,"of":0,"damage":8,"through":0,"knock":30,"power":3},
+            {"guard":2,"part":2,"reaction":1,"of":0,"damage":8,"through":0,"knock":30,"power":3},
+            {"guard":1,"part":0,"reaction":1,"of":0,"damage":8,"through":0,"knock":30,"power":3},
+            {"guard":0,"part":0,"reaction":7,"of":1,"damage":12,"through":10,"knock":60,"power":3},
+            {"guard":0,"part":0,"reaction":36,"of":0,"damage":25,"through":0,"knock":90,"power":3},
+            {"guard":0,"part":0,"reaction":0,"of":0,"damage":10,"through":0,"knock":30,"power":3},
+            {"guard":0,"part":0,"reaction":22,"of":0,"damage":40,"through":0,"knock":99,"power":3}],
         "motions":{
-            "225":{"damage":8,"knock":30,"reaction":1,"hits":[[5,8,1]],"open":14},
-            "229":{"damage":8,"knock":30,"reaction":1,"guard":2,"part":2,"hits":[[5,8,1]],"open":14},
-            "233":{"damage":8,"knock":30,"reaction":1,"guard":1,"hits":[[5,20,1]]},
-            "300":{"damage":12,"knock":60,"reaction":7,"effect":12},
-            "301":{"damage":25,"knock":90},"302":{"damage":10,"hits":[[8,12,1]]},
-            "303":{"damage":40,"knock":99,"reaction":22,"hits":[[8,12,1]]},"304":{"damage":10,"hits":[[4,6,1]]}}}"#;
+            "225":{"hits":[[5,8,1,1]],"open":14},"229":{"hits":[[5,8,1,2]],"open":14},"233":{"hits":[[5,20,1,3]]},
+            "300":{"effects":[[12,5,0,[20,116,0,500,10,4]]]},
+            "301":{"hits":[[14,15,1,5]],"victims":[305,305,305],"hold":[2,65535]},
+            "302":{"hits":[[8,12,1,6]]},"303":{"hits":[[8,12,1,7]]},"304":{"hits":[[4,6,1,6]]},
+            "305":{"path":[60,60,100,120],"up":[90,90,120,10]}}}"#;
     let mut f: moves::Fighter = serde_json::from_str(one).unwrap();
     for (n, m) in &mut f.motions {
         m.frames = if *n < 300 { 24 } else { 40 };
@@ -37,6 +45,7 @@ fn fighters() -> Vec<moves::Fighter> {
     for n in (38..75).chain(100..210).chain([28, 29, 30, 31, 32, 33, 37, 20, 9, 12]) {
         f.motions.entry(n).or_default().frames = 16;
     }
+    f.prepare();
     vec![f]
 }
 fn close(mode: Mode) -> Fight {
@@ -127,7 +136,8 @@ fn projectiles_and_grabs() {
         assert!(f.shots.is_empty());
         f.players[1].hp
     };
-    assert_eq!((shoot(0), shoot(button::TARGET)), (LIFE - 120, LIFE));
+    // (a tenth of it goes through a guard)
+    assert_eq!((shoot(0), shoot(button::TARGET)), (LIFE - 120, LIFE - 12));
     // a grab goes through a guard
     let mut f = close(Mode::Versus);
     let half =
@@ -135,8 +145,26 @@ fn projectiles_and_grabs() {
     for pad in half {
         hold(&mut f, &all, 2, pad, button::TARGET);
     }
-    hold(&mut f, &all, 20, 0, button::TARGET);
-    assert_eq!(f.players[1].hp, LIFE - 250);
+    hold(&mut f, &all, 6, 0, button::TARGET);
+    let (from, p) = (f.players[0].pos.x, &f.players[1]);
+    assert_eq!((p.action, p.motion, p.hp), (Action::Held, 305, LIFE));
+    assert!(p.pos.x > from + 0.5, "the disc has it before who throws");
+    hold(&mut f, &all, 44, 0, 0);
+    let p = &f.players[1];
+    assert_eq!((p.hp, p.action), (LIFE - 250, Action::Down), "{}", p.motion);
+    assert!((p.pos.x - from - 1.2).abs() < 0.3, "{} {from}", p.pos.x);
+    hold(&mut f, &all, 90, 0, 0);
+    assert!(f.players.iter().all(|p| p.action == Action::Idle && p.held.is_none() && p.holds.is_none()));
+}
+
+#[test]
+fn who_waits_for_a_blow_takes_the_hand_that_gives_it() {
+    let mut all = fighters();
+    all[0].motions.get_mut(&302).unwrap().goes = Some(moves::Goes::Counter(301));
+    let mut f = close(Mode::Versus);
+    f.players[1].begin(302, 10, false);
+    hold(&mut f, &all, 60, 1, 0);
+    assert_eq!([f.players[0].hp, f.players[1].hp], [LIFE - 250, LIFE]);
 }
 
 #[test]
@@ -244,7 +272,7 @@ fn a_real_pak() -> Result<()> {
             g.time = 9;
             // every motion a fight can ask for is there, and a few are drawn
             let f = &data.fighters[id];
-            let clips: HashSet<_> = data.model(g.picks[0]).clips.iter().map(|c| c.0.as_str()).collect();
+            let clips: HashSet<_> = data.model(g.picks[0]).clips.iter().map(|c| c.about().0).collect();
             let commands = f.commands.iter().map(|c| c.motion);
             let shared =
                 [0, 5, 9, 12, 15, 16, 18, 20, 28, 29, 30, 31, 32, 33, 37, 112, 117, 138, 170, 171, 182, 183, 206, 207];
@@ -304,6 +332,44 @@ fn a_real_pak() -> Result<()> {
     Ok(())
 }
 
+/// What each command does to one who stands there, near or far. Needs the converted data.
+#[test]
+fn every_command_does_something() {
+    let Some(root) = std::env::var_os("KOFMI2_ASSETS") else { return };
+    let Ok(bytes) = std::fs::read(std::path::Path::new(&root).join("manifest.json")) else { return };
+    let mut data: Catalog = serde_json::from_slice(&bytes).unwrap();
+    data.fighters.iter_mut().for_each(moves::Fighter::prepare);
+    let all = &data.fighters;
+    let (mut good, mut idle) = (0, vec![]);
+    for (id, f) in all.iter().enumerate() {
+        let commands: std::collections::BTreeMap<u16, &moves::Command> =
+            f.commands.iter().map(|c| (c.motion, c)).collect();
+        for (&motion, c) in &commands {
+            let mut best = [0; 2];
+            for (k, gap) in [0.8, 2.2].into_iter().enumerate() {
+                for air in [false, true] {
+                    let mut g = Fight::new(all, Mode::Versus, [id, 0]);
+                    g.phase = Phase::Play;
+                    g.players[0].pos.x = -gap / 2.;
+                    g.players[1].pos.x = gap / 2.;
+                    g.players[0].begin(motion, c.class, air);
+                    for _ in 0..400 {
+                        g.tick(all, &Input::default());
+                    }
+                    best[k] = best[k].max(g.players[1].life - g.players[1].hp);
+                }
+            }
+            if best == [0; 2] {
+                idle.push(format!("{id}:{motion} c{} {:?}", c.class, f.motion(motion).goes))
+            } else {
+                good += 1
+            }
+        }
+    }
+    // the others only move, change the stance or wait for a blow
+    assert!(good >= 790 && idle.len() < 60, "{good} do, {} do not: {idle:#?}", idle.len());
+}
+
 /// Everybody at once: a match among computers, two of the same running side by side.
 fn brawl(all: &[moves::Fighter], ids: &[usize], teams: bool) -> Fight {
     let mut pair = [Fight::among(all, Mode::Party, ids, teams), Fight::among(all, Mode::Party, ids, teams)];
@@ -311,6 +377,8 @@ fn brawl(all: &[moves::Fighter], ids: &[usize], teams: bool) -> Fight {
         (f.humans, f.seed) = (0, 77 + ids[0] as u32);
     }
     let (mut hits, mut changes) = (0, 0);
+    let throws = ids.iter().flat_map(|&id| all[id].motions.values()).filter(|m| m.victims.is_some());
+    let throw = throws.map(|m| m.hits.len() as u8).max().unwrap_or(0);
     let mut foes: Vec<_> = pair[0].players.iter().map(|p| p.foe).collect();
     for _ in 0..60_000 {
         let [a, b] = &mut pair;
@@ -319,10 +387,11 @@ fn brawl(all: &[moves::Fighter], ids: &[usize], teams: bool) -> Fight {
         assert_eq!(a.hash(), b.hash());
         hits += u32::from(matches!(event, Event::Hit(_)));
         for (i, p) in a.players.iter().enumerate() {
-            assert!(p.pos.length() <= 3.901 && (0. ..4.).contains(&p.height));
+            // (the highest throw of the disc lets go at 9.2 m)
+            assert!(p.pos.length() <= 3.901 && (0. ..10.).contains(&p.height));
             assert!(p.foe != i && a.side(p.foe) != a.side(i));
-            // together they let everybody down again
-            assert!(p.combo <= 6);
+            // together they let everybody down again, but a throw that began goes to its end
+            assert!(p.combo <= 6 + throw, "{}", p.motion);
             changes += u32::from(p.foe != foes[i]);
             foes[i] = p.foe;
         }
@@ -378,11 +447,12 @@ fn blows_meet_every_opponent_and_no_partner() {
 fn catalog() -> Catalog {
     Catalog {
         pack: "kofmi2".into(),
-        format: 2,
+        format: 3,
         fighters: (0..FACES.len()).flat_map(|_| fighters()).collect(),
         arenas: vec![Arena { id: "st01a".into(), file: String::new(), clips: vec![], loops: vec![] }],
         pictures: vec![],
         music: vec![],
+        effects: Default::default(),
         art: [("g_meter000".to_owned(), (1, [256., 128.]))].into(),
     }
 }
