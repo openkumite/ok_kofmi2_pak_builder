@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "kofmi2_pak"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -751,7 +751,7 @@ dependencies = [
 [[package]]
 name = "ok_kofmi2_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_kofmi2_converter?branch=main#65a7addb8a55e3276f7a19feff4b9c6b73cb82c8"
+source = "git+https://github.com/openkumite/ok_kofmi2_converter?branch=main#81db41493f90279386657e3f8ea632197ce3d87c"
 dependencies = [
  "anyhow",
  "ok_converter_common",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "ok_kofmi2_pak_builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "kumite_pak",

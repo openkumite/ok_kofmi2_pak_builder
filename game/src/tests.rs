@@ -1,8 +1,10 @@
 use super::*;
-use crate::fight::{Action, LIFE, Phase};
+use crate::fight::{Action, Phase};
 use sdk::Call;
 use std::{collections::HashSet, fs::File, io::BufReader};
 
+/// In tenths, as the fight counts.
+const LIFE: u16 = 2000;
 const BACK: u16 = button::RIGHT;
 
 fn key(k: Key) -> Input {
@@ -18,7 +20,7 @@ fn fighters() -> Vec<moves::Fighter> {
             {"id":1,"class":8,"after":255,"steps":[[2,0,0],[3,0,0],[6,1,0]],"motion":300},
             {"id":2,"class":9,"after":255,"steps":[[6,0,0],[3,0,0],[2,0,0],[1,0,0],[4,2,0]],"motion":301},
             {"id":3,"class":8,"after":255,"steps":[[4,0,1],[6,4,0]],"motion":302},
-            {"id":4,"class":20,"after":255,"steps":[[2,0,0],[3,0,0],[6,0,0],[2,0,0],[3,0,0],[6,1,0]],"motion":303},
+            {"id":4,"class":20,"after":255,"steps":[[2,0,0],[3,0,0],[6,0,0],[2,0,0],[3,0,0],[6,1,0]],"motion":303,"cost":1},
             {"id":5,"class":2,"after":1,"steps":[[5,2,0]],"motion":304}],
         "motions":{
             "225":{"damage":8,"knock":30,"reaction":1,"hits":[[5,8,1]],"open":14},
@@ -38,7 +40,7 @@ fn fighters() -> Vec<moves::Fighter> {
     vec![f]
 }
 fn close(mode: Mode) -> Fight {
-    let mut f = Fight::new(mode, [0, 0]);
+    let mut f = Fight::new(&fighters(), mode, [0, 0]);
     f.phase = Phase::Play;
     f.players[0].pos.x = -0.45;
     f.players[1].pos.x = 0.45;
@@ -60,17 +62,18 @@ fn trades_and_guards() {
         hold(&mut f, &all, 30, a, b);
         f.players.map(|p| p.hp)
     };
-    assert_eq!(hit(1, 0), [LIFE, LIFE - 8]);
+    assert_eq!(hit(1, 0), [LIFE, LIFE - 80]);
     let both = {
         let mut f = close(Mode::Versus);
         hold(&mut f, &all, 30, 1, 1);
         f.players.map(|p| p.hp)
     };
-    assert_eq!(both, [LIFE - 8; 2]);
+    // each is hit in the middle of a move: a counter
+    assert_eq!(both, [LIFE - 100; 2]);
     assert_eq!(hit(1, button::TARGET), [LIFE; 2]);
     assert_eq!(hit(1, BACK), [LIFE; 2]);
     // a low one goes under a standing guard
-    assert_eq!(hit(1 | button::DOWN, button::TARGET), [LIFE, LIFE - 8]);
+    assert_eq!(hit(1 | button::DOWN, button::TARGET), [LIFE, LIFE - 80]);
     assert_eq!(hit(1 | button::DOWN, BACK | button::DOWN), [LIFE; 2]);
 }
 
@@ -79,7 +82,7 @@ fn commands_come_from_the_stick() {
     use button::{DOWN, LEFT, RIGHT};
     let all = fighters();
     let run = |steps: &[(u16, u32)]| {
-        let mut f = Fight::new(Mode::Practice, [0, 0]);
+        let mut f = Fight::new(&all, Mode::Practice, [0, 0]);
         for &(pad, n) in steps {
             hold(&mut f, &all, n, pad, 0);
         }
@@ -94,14 +97,14 @@ fn commands_come_from_the_stick() {
     assert_ne!(run(&[(DOWN, 3), (DOWN | RIGHT, 30), (RIGHT, 3), (RIGHT | 1, 2)]), 300, "too slow");
     // without power the super's command is the special's
     assert_eq!(run(&[&quarter[..], &quarter[..], &[(RIGHT | 1, 2)]].concat()), 300);
-    let mut f = Fight::new(Mode::Practice, [0, 0]);
+    let mut f = Fight::new(&all, Mode::Practice, [0, 0]);
     f.players[0].power = 100;
     for (pad, n) in [&quarter[..], &quarter[..], &[(RIGHT | 1, 2)]].concat() {
         hold(&mut f, &all, n, pad, 0);
     }
     assert_eq!((f.players[0].motion, f.players[0].power), (303, 0));
     // the second player's directions are mirrored, and a follow-up needs its first part
-    let mut f = Fight::new(Mode::Versus, [0, 0]);
+    let mut f = Fight::new(&all, Mode::Versus, [0, 0]);
     f.phase = Phase::Play;
     for (pad, n) in [(2, 1), (0, 40), (DOWN, 3), (DOWN | LEFT, 3), (LEFT, 1), (LEFT | 1, 6), (0, 3), (2, 2)] {
         hold(&mut f, &all, n, 0, pad);
@@ -116,7 +119,7 @@ fn commands_come_from_the_stick() {
 fn projectiles_and_grabs() {
     let all = fighters();
     let shoot = |b| {
-        let mut f = Fight::new(Mode::Versus, [0, 0]);
+        let mut f = Fight::new(&all, Mode::Versus, [0, 0]);
         f.phase = Phase::Play;
         for (pad, n) in [(button::DOWN, 3), (button::DOWN | button::RIGHT, 3), (button::RIGHT | 1, 2), (0, 60)] {
             hold(&mut f, &all, n, pad, b);
@@ -124,7 +127,7 @@ fn projectiles_and_grabs() {
         assert!(f.shots.is_empty());
         f.players[1].hp
     };
-    assert_eq!((shoot(0), shoot(button::TARGET)), (LIFE - 12, LIFE));
+    assert_eq!((shoot(0), shoot(button::TARGET)), (LIFE - 120, LIFE));
     // a grab goes through a guard
     let mut f = close(Mode::Versus);
     let half =
@@ -133,7 +136,31 @@ fn projectiles_and_grabs() {
         hold(&mut f, &all, 2, pad, button::TARGET);
     }
     hold(&mut f, &all, 20, 0, button::TARGET);
-    assert_eq!(f.players[1].hp, LIFE - 25);
+    assert_eq!(f.players[1].hp, LIFE - 250);
+}
+
+#[test]
+fn a_combo_does_less_with_each_new_move() {
+    let all = fighters();
+    let mut f = close(Mode::Versus);
+    // near enough for both, though the first pushes away
+    f.players[1].pos.x = 0.3;
+    // the second one lands while the first still staggers
+    for (pad, n) in [(1, 2), (0, 13), (button::DOWN | 1, 2), (button::DOWN, 14)] {
+        hold(&mut f, &all, n, pad, 0);
+    }
+    assert_eq!(LIFE - f.players[1].hp, 80 + 68);
+    // short and full jumps by how long up is held
+    let top = |ticks| {
+        let mut f = Fight::new(&all, Mode::Practice, [0, 0]);
+        let mut top = 0f32;
+        for i in 0..60 {
+            hold(&mut f, &all, 1, if i < ticks { button::UP } else { 0 }, 0);
+            top = top.max(f.players[0].height);
+        }
+        top
+    };
+    assert!((top(2) - 1.07).abs() < 0.02 && (top(9) - 1.54).abs() < 0.02, "{} {}", top(2), top(9));
 }
 
 #[test]
@@ -147,7 +174,7 @@ fn practice_heals_and_focus_loss_pauses() {
     let all = fighters();
     let mut f = close(Mode::Practice);
     hold(&mut f, &all, 20, 1, 0);
-    assert_eq!(f.players[1].hp, LIFE - 8);
+    assert_eq!(f.players[1].hp, LIFE - 80);
     f.tick(&all, &Input { blurred: true, ..Default::default() });
     let ticks = f.ticks;
     hold(&mut f, &all, 140, 0, 0);
@@ -169,7 +196,7 @@ fn knockout_and_timeout() {
     hold(&mut f, &all, 190, 0, 0);
     assert_eq!((f.round, f.phase), (2, Phase::Play));
     f.time = 1;
-    f.players[1].hp = 98;
+    f.players[1].hp = 980;
     assert_eq!(f.tick(&all, &Input::default()), Event::Finish(0));
     hold(&mut f, &all, 46, 0, 0);
     assert_eq!(f.tick(&all, &key(Key::Start)), Event::Continue);
@@ -232,7 +259,7 @@ fn a_real_pak() -> Result<()> {
         }
         // two computers finish a match, inside the arena
         let all = &app.data.fighters;
-        let mut f = Fight::new(Mode::Demo, [id, (id + 1) % count]);
+        let mut f = Fight::new(all, Mode::Demo, [id, (id + 1) % count]);
         for tick in 0..60_000 {
             assert!(tick < 50_000, "{id} never ends");
             match f.tick(all, &Input::default()) {

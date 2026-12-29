@@ -1,4 +1,5 @@
 //! Local matches with the disc's own moves, and a motion gallery.
+mod cloth;
 mod fight;
 mod glb;
 mod moves;
@@ -10,8 +11,10 @@ use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::Deserialize;
 
-const MODES: [Mode; 4] = [Mode::Solo, Mode::Versus, Mode::Practice, Mode::Arcade];
-const MENU: [&str; 5] = ["VS CPU", "VS PLAYER", "PRACTICE", "ARCADE", "MOTION GALLERY"];
+/// Of the menu's lines (ui.rs has their pictures); the fifth is the gallery of motions.
+const MODES: [Mode; 4] = [Mode::Arcade, Mode::Solo, Mode::Versus, Mode::Practice];
+/// The menu shows a fight between computers after so many ticks.
+const IDLE: u32 = 60 * 40;
 const LADDER: usize = 8;
 const COLUMNS: usize = 5;
 
@@ -29,6 +32,8 @@ struct Catalog {
     arenas: Vec<Arena>,
     pictures: Vec<Picture>,
     music: Vec<Song>,
+    #[serde(skip)]
+    art: ui::Art,
 }
 #[derive(Deserialize)]
 struct Arena {
@@ -64,7 +69,7 @@ impl Catalog {
         let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
         let mut data: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            data.pack == "kofmi2" && data.format == 1 && data.fighters.len() == FACES.len() && !data.arenas.is_empty(),
+            data.pack == "kofmi2" && data.format == 2 && data.fighters.len() == FACES.len() && !data.arenas.is_empty(),
             "Rebuild this pak from the European disc"
         );
         for f in &mut data.fighters {
@@ -157,7 +162,7 @@ impl Session {
         }
         sdk::duck(false);
         sdk::release_keys();
-        sdk::touch_menu(page != Page::Battle);
+        sdk::touch_menu(false);
     }
     fn music(&mut self, data: &Catalog) {
         let name = match self.page {
@@ -192,7 +197,7 @@ impl Session {
         if self.picks[0] == self.picks[1] {
             self.picks[1].costume ^= 1;
         }
-        self.game = Some(Fight::new(mode, self.picks.map(|p| p.id)));
+        self.game = Some(Fight::new(&data.fighters, mode, self.picks.map(|p| p.id)));
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
@@ -235,6 +240,8 @@ impl Session {
             }
             if let Some(&(_, key)) = input.keys.first() {
                 self.press(data, key);
+            } else if self.page == Page::Menu && self.time > IDLE {
+                self.start(data, Mode::Demo);
             }
         }
         self.music(data);
@@ -244,14 +251,12 @@ impl Session {
         let confirm = matches!(key, Key::Start | Key::Button(2 | 3));
         match self.page {
             Page::Menu => match key {
-                Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, delta, MENU.len()),
-                Key::Back => sdk::exit(""),
-                Key::Button(2 | 3) => {
-                    self.cursor = 0;
-                    self.bout = 0;
-                    self.start(data, if key == Key::Button(2) { Mode::Demo } else { Mode::Solo });
+                Key::Up | Key::Down | Key::Left | Key::Right => {
+                    self.cursor = cycle(self.cursor, delta, MODES.len() + 1);
+                    self.time = 0;
                 }
-                Key::Start | Key::Button(0 | 1) => {
+                Key::Back => sdk::exit(""),
+                _ if confirm => {
                     self.bout = 0;
                     self.go(Page::Select(0));
                 }
@@ -274,7 +279,7 @@ impl Session {
                         self.clip = 0;
                         self.go(Page::Gallery);
                     }
-                    (3, _) => self.start(data, Mode::Arcade),
+                    (0, _) => self.start(data, Mode::Arcade),
                     (_, 0) => self.go(Page::Select(1)),
                     _ => self.go(Page::Stage),
                 },
@@ -284,7 +289,7 @@ impl Session {
                 Key::Left | Key::Right | Key::Up | Key::Down => {
                     self.arena = cycle(self.arena, delta, data.arenas.len())
                 }
-                Key::Back => self.go(Page::Select(1)),
+                Key::Back | Key::Button(0 | 1) => self.go(Page::Select(1)),
                 _ if confirm => self.start(data, MODES[self.cursor]),
                 _ => {}
             },
@@ -312,8 +317,8 @@ struct Player {
 }
 impl Player {
     fn open() -> Result<Self> {
-        let data = Catalog::load()?;
-        view::pictures(&data)?;
+        let mut data = Catalog::load()?;
+        data.art = view::pictures(&data)?;
         let mut session = Session::default();
         session.go(Page::Menu);
         session.music(&data);

@@ -1,6 +1,6 @@
 //! One arena and up to two fighters, resident only while used. Fighters are skinned here, four bones a vertex; each of
 //! their meshes has a skeleton of its own.
-use crate::{Catalog, Page, Session, fight::Action, glb::Info};
+use crate::{Catalog, Page, Session, cloth::Cloth, fight::Action, glb::Info, moves::Costume, ui::Art};
 use anyhow::{Context, Result, anyhow, ensure};
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
 use kumite_assets::console::formats::gltf_model::{self as model, Clip, ModelData, Track};
@@ -17,20 +17,36 @@ fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
 }
 
-pub fn pictures(data: &Catalog) -> Result<()> {
-    for (id, name) in crate::ui::PICTURES {
-        let file =
-            &data.pictures.iter().find(|p| p.name == name).with_context(|| format!("Missing picture {name}"))?.file;
-        let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
-        ensure!(sdk::texture(id, [img.width(), img.height()], true, &img), "Cannot load {file}");
+/// The wall behind the fighters to choose from.
+const WALL: u32 = GLOW + 1;
+
+pub fn pictures(data: &Catalog) -> Result<Art> {
+    let mut art = Art::new();
+    for (id, p) in (1..).zip(&data.pictures) {
+        let img = image::load_from_memory_with_format(&read(&p.file)?, image::ImageFormat::Png)?.into_rgba8();
+        let size = [img.width(), img.height()];
+        ensure!(sdk::texture(id, size, true, &img), "Cannot load {}", p.file);
+        if p.name == "back001" {
+            ensure!(scene::material(WALL, size, Filter::Smooth, &img), "Cannot load {}", p.file);
+        }
+        art.insert(p.name.clone(), (id, size.map(|x| x as f32)));
     }
+    let corner = |x: f32, y: f32| Vertex {
+        pos: [x * 12., 1. + y * 6., -6.],
+        normal: [0., 0., 1., 0.],
+        uv: [x * 4., -y * 2.],
+        color: [0.35, 0.4, 0.55, 1.],
+        material: [0.; 4],
+    };
+    let wall = [corner(-1., -1.), corner(1., -1.), corner(1., 1.), corner(-1., 1.)];
+    ensure!(scene::mesh(WALL, WALL, Surface::Scenery, false, &wall, &[0, 1, 2, 0, 2, 3]), "Cannot load the wall");
     let spot = (0..32 * 32).flat_map(|i| {
         let at = Vec2::new((i % 32) as f32, (i / 32) as f32) / 15.5 - 1.;
         let light = (1. - at.length()).max(0.).powf(1.6);
         [255, 255, 255, (light * 255.) as u8].map(|c| if c == 255 { (light * 255.) as u8 } else { c })
     });
     ensure!(scene::material(GLOW, [32, 32], Filter::Smooth, &spot.collect::<Vec<_>>()), "Cannot load the glow");
-    Ok(())
+    Ok(art)
 }
 
 struct Part {
@@ -76,6 +92,7 @@ struct Model {
     materials: Vec<u32>,
     skins: Vec<Vec<(usize, Mat4)>>,
     hips: usize,
+    cloth: Cloth,
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -89,7 +106,7 @@ impl Drop for Model {
 }
 
 impl Model {
-    fn load(file: &str, slot: usize, loops: &[String]) -> Result<Self> {
+    fn load(file: &str, slot: usize, loops: &[String], worn: Option<&Costume>) -> Result<Self> {
         let bytes = read(file)?;
         let info = Info::read(&bytes)?;
         let data = ModelData::from_glb(&bytes).map_err(|e| anyhow!("{file}: {e}"))?;
@@ -102,7 +119,8 @@ impl Model {
         let base = slot as u32 * PER_SLOT;
         let skins = info.skins(&bytes)?;
         drop(bytes);
-        let mut this = Self { file: file.into(), data, parts: vec![], materials: vec![], skins, hips: 0 };
+        let mut this =
+            Self { file: file.into(), data, parts: vec![], materials: vec![], skins, hips: 0, cloth: Cloth::default() };
         let m = &mut this.data;
         for (i, im) in m.images.drain(..).enumerate() {
             let id = base + 1 + i as u32;
@@ -118,6 +136,7 @@ impl Model {
         if actor {
             let bip = |n: &model::Node| n.name.ends_with("_Bip01") || n.name.ends_with("_Bip");
             this.hips = m.nodes.iter().position(bip).with_context(|| format!("{file} has no hips"))?;
+            this.cloth = worn.map(|c| Cloth::new(&m.nodes, c)).unwrap_or_default();
         }
         let rest = model::rest_globals(&m.nodes);
         let mut animated = vec![actor; m.nodes.len()];
@@ -143,7 +162,8 @@ impl Model {
                 _ => Surface::Scenery,
             };
             let mut up = Some(node);
-            let mut moves = false;
+            // a skeleton moves its mesh from anywhere
+            let mut moves = skin.is_some();
             while let Some(k) = up {
                 moves |= animated[k];
                 up = m.nodes[k].parent;
@@ -189,12 +209,15 @@ impl Model {
             this.clear_ring(loops, &lists)?;
         }
         let m = &mut this.data;
-        // what is seen through is drawn after what is not: first a shining floor's mirror image below it, then the arena,
+        // what is solid from the ring outwards, so that little is painted twice;
+        // what is seen through is drawn after it: first a shining floor's mirror image below it, then the arena,
         // then what lies on it
-        this.parts.sort_by_key(|p| {
+        this.parts.sort_by_cached_key(|p| {
             let clear = matches!(p.surface, Surface::Translucent | Surface::Additive);
             let below = p.vertices.iter().all(|v| v.pos[1] <= -0.01);
-            (clear, clear && !below, clear && !m.nodes[p.node].name.starts_with("world"))
+            let far = p.vertices.iter().map(|v| Vec3::from(v.pos).length()).fold(0., f32::max);
+            let ring = if clear || actor { 0 } else { (far * 100.) as u32 };
+            (clear, clear && !below, clear && !m.nodes[p.node].name.starts_with("world"), ring)
         });
         m.indices.clear();
         m.prims.clear();
@@ -205,7 +228,7 @@ impl Model {
         self.skins.iter().map(|k| k.iter().map(|&(j, inverse)| globals[j] * inverse).collect()).collect()
     }
 
-    /// Leaves out what stands in the ring: the game's program puts such props (curtains, statues, birds) in their places,
+    /// Leaves out what stands in the ring: the game's program puts such props (broken walls and pillars, windmills) in their places,
     /// in their own files they are all at the middle. `lists`: the parts' triangles.
     /// shortcut: told by place; put them where they belong when the program's places are decoded.
     fn clear_ring(&mut self, loops: &[String], lists: &[Vec<u32>]) -> Result<()> {
@@ -221,12 +244,11 @@ impl Model {
                 if *inside || name.starts_with("world") || name.starts_with("m05_") {
                     continue;
                 }
-                // what lies on the floor is a part of it, but for fallen curtains (maku)
-                let low = if name.contains("_maku") { -0.1 } else { 0.3 };
                 p.pose(&self.data, &globals, &palettes)?;
                 *inside = list.as_chunks::<3>().0.iter().any(|t| {
                     let [a, b, c] = t.map(|i| Vec3::from(p.vertices[i as usize].pos));
-                    let ring = |v: Vec3| v.xz().length() < 5.5 && (low..3.).contains(&v.y);
+                    // what lies on the floor is a part of it
+                    let ring = |v: Vec3| v.xz().length() < 5.5 && (0.3..3.).contains(&v.y);
                     // points at most half a metre apart, for triangles larger than the ring
                     let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
                     let n = (longest * 2.).ceil().clamp(1., 60.) as usize;
@@ -291,6 +313,7 @@ impl Model {
             * Mat4::from_rotation_y(face.x.atan2(face.y))
             * Mat4::from_translation(Vec3::new(-hips.x, 0., -hips.z));
         globals.iter_mut().for_each(|g| *g = place * *g);
+        self.cloth.swing(&self.data.nodes, &mut globals, s.tick);
         self.move_parts(&globals, s, |name| {
             let name = name.trim_end_matches("Shape");
             let held = name.ends_with("bi_boR") || name.ends_with("lk_armsR");
@@ -332,11 +355,17 @@ pub struct View {
     slots: [Option<Model>; 3],
 }
 impl View {
-    fn model(&mut self, slot: usize, file: &str, loops: &[String]) -> Result<&mut Model> {
+    fn arena(&mut self, file: &str, loops: &[String]) -> Result<&mut Model> {
+        self.model(0, file, loops, None)
+    }
+    fn fighter(&mut self, slot: usize, c: &Costume) -> Result<&mut Model> {
+        self.model(slot, &c.file, &[], Some(c))
+    }
+    fn model(&mut self, slot: usize, file: &str, loops: &[String], worn: Option<&Costume>) -> Result<&mut Model> {
         let entry = &mut self.slots[slot];
         if entry.as_ref().is_none_or(|m| m.file != file) {
             *entry = None;
-            *entry = Some(Model::load(file, slot, loops)?);
+            *entry = Some(Model::load(file, slot, loops, worn)?);
         }
         entry.as_mut().context("Missing model")
     }
@@ -349,9 +378,11 @@ impl View {
         s.lights[0] = Light { toward: dir, color: [0.56, 0.52, 0.47] };
         s.lights[1] = Light { toward: [-0.4, 0.44, -0.8], color: [0.22, 0.27, 0.36] };
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
-        if !matches!(g.page, Page::Select(_)) {
+        if matches!(g.page, Page::Select(_)) {
+            s.meshes.push(WALL);
+        } else if !matches!(g.page, Page::Menu | Page::Clear) {
             let arena = &data.arenas[g.arena];
-            self.model(0, &arena.file, &arena.loops)?.arena(&mut s, &arena.loops)?;
+            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops)?;
         }
         let mut points = [[0.; 3]; 2];
         let mut lights = vec![];
@@ -371,7 +402,7 @@ impl View {
                 let won = p.action == Action::Win;
                 let clip = if won { "select".into() } else { format!("motion_{:03}", p.motion) };
                 let pos = Vec3::new(p.pos.x, p.height, p.pos.y);
-                self.model(i + 1, &c.file, &[])?.act(&mut s, &clip, u32::from(p.frame), p.looped(), pos, p.face)?;
+                self.fighter(i + 1, c)?.act(&mut s, &clip, u32::from(p.frame), p.looped(), pos, p.face)?;
                 points[i] = [p.pos.x, 0., p.pos.y];
             }
             for shot in &f.shots {
@@ -392,21 +423,15 @@ impl View {
         } else if g.page == Page::Gallery {
             let (name, _) = &data.model(g.picks[0]).clips[g.clip];
             s.eye = [g.zoom * g.yaw.sin(), 1.2, g.zoom * g.yaw.cos()];
-            self.model(1, &data.model(g.picks[0]).file, &[])?.act(&mut s, name, g.time, true, Vec3::ZERO, Vec2::Y)?;
+            self.fighter(1, data.model(g.picks[0]))?.act(&mut s, name, g.time, true, Vec3::ZERO, Vec2::Y)?;
         } else if let Page::Select(side) = g.page {
-            // left of the middle, for the fighter to stand at the right
-            (s.eye, s.target) = ([-1.05, 1.15, 4.4], [-1.05, 1., 0.]);
+            // the fighter stands beside the faces
+            let x = if side == 0 { -0.95 } else { 0.95 };
+            (s.eye, s.target) = ([x * 1.2, 1.15, 5.6], [x * 1.2, 1.03, 0.]);
             // while the cursor runs over the faces nobody is loaded
-            let file = &data.model(g.picks[side]).file;
-            if g.time > 12 || self.slots[1].as_ref().is_some_and(|m| m.file == *file) {
-                self.model(1, file, &[])?.act(
-                    &mut s,
-                    "select",
-                    g.time.saturating_sub(13),
-                    false,
-                    Vec3::ZERO,
-                    Vec2::Y,
-                )?;
+            let c = data.model(g.picks[side]);
+            if g.time > 12 || self.slots[1].as_ref().is_some_and(|m| m.file == c.file) {
+                self.fighter(1, c)?.act(&mut s, "select", g.time.saturating_sub(13), false, Vec3::ZERO, Vec2::Y)?;
             }
         } else {
             let yaw = g.time as f32 * 0.003;
