@@ -33,6 +33,7 @@ Let go of up at once for a short jump; both jumps go further from a run. Special
 circles, charges, follow-ups. Super moves take one to three stocks of power.
 
 On a phone or tablet the touch pad works in the menus as in a fight.
+Matches of four are much faster there with OpenKumite 0.14.1 or newer.
 
 ## Multiplayer
 
