@@ -33,6 +33,7 @@ Let go of up at once for a short jump; both jumps go further from a run. Special
 circles, charges, follow-ups. Super moves take one to three stocks of power.
 
 On a phone or tablet the touch pad works in the menus as in a fight.
+Matches of four are much faster there with OpenKumite 0.14.1 or newer.
 
 ## Multiplayer
 
@@ -42,8 +43,8 @@ two can share a keyboard.
 
 Each fighter faces the nearest opponent and changes to another one between moves. Blows hit every opponent they reach, not
 a partner. After six hits nobody can go on with a combo until the one who was hit is up again. The last side standing wins
-the round, and two rounds the match. The disc has only matches of two at a time, so these rules, the camera and the display
-are this pak's own.
+the round, and two rounds the match. The disc has only matches of two at a time, so these rules and the camera are this pak's
+own; the bars, the gauges and the letters are the disc's.
 
 Up to four devices can play in a room. They meet through a [matchbox](https://github.com/johanhelsing/matchbox) server,
 which one of you has to run:

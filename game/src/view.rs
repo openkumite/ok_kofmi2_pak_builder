@@ -3,7 +3,7 @@
 use crate::{
     Catalog, Page, Session,
     cloth::Cloth,
-    fight::{Action, Fight},
+    fight::{Action, Fight, Player},
     glb::Info,
     moves::Costume,
     ui::Art,
@@ -56,39 +56,81 @@ pub fn pictures(data: &Catalog) -> Result<Art> {
     Ok(art)
 }
 
+/// A vertex of a mesh that moves, as the file has it. All in fours, so that they are computed at once.
+struct Point {
+    pos: [f32; 4],
+    normal: [f32; 4],
+    joints: [usize; 4],
+    weights: [f32; 4],
+    /// Its bones and weights are those of the one before.
+    same: bool,
+}
+type Columns = [[f32; 4]; 4];
+
 struct Part {
     id: u32,
     node: usize,
     surface: Surface,
-    /// A mesh that moves has one source vertex for each it sends; one that stays has none.
-    source: Vec<usize>,
+    /// A mesh that moves has one for each vertex it sends; one that stays has none.
+    points: Vec<Point>,
     vertices: Vec<Vertex>,
     skin: Option<usize>,
+    /// The middle and the reach of a mesh that moves without a skeleton.
+    ball: Option<(Vec3, f32)>,
     /// Back from where the loader put a mesh without a skeleton.
     local: Mat4,
 }
 
+/// `m` times `v`, without the last column's share.
+fn turn(m: &Columns, v: &[f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|r| m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2])
+}
+
 impl Part {
-    fn pose(&mut self, m: &ModelData, globals: &[Mat4], palettes: &[Vec<Mat4>]) -> Result<()> {
-        let matrix = globals[self.node] * self.local;
-        let bones = self.skin.map(|k| &palettes[k]);
-        for (out, &i) in self.vertices.iter_mut().zip(&self.source) {
-            let v = &m.vertices[i];
-            let (mut at, mut normal) = (Vec3::ZERO, Vec3::ZERO);
-            if let Some(bones) = bones {
-                for (j, w) in v.joints.into_iter().zip(v.weights).filter(|x| x.1 > 0.) {
-                    let bone = bones.get(j as usize).context("joint outside the skeleton")?;
-                    at += bone.transform_point3(v.pos.into()) * w;
-                    normal += bone.transform_vector3(v.normal.into()) * w;
+    fn points(vertices: &[model::Vertex], bones: Option<usize>) -> Result<Vec<Point>> {
+        let mut out: Vec<Point> = Vec::with_capacity(vertices.len());
+        for v in vertices {
+            let (joints, weights) = match bones {
+                Some(n) => {
+                    // the heaviest first, so that the rest can be left out at the first without a weight
+                    let mut pairs: Vec<_> = v.joints.into_iter().zip(v.weights).collect();
+                    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    ensure!(pairs.iter().all(|p| p.1 <= 0. || (p.0 as usize) < n), "joint outside the skeleton");
+                    (std::array::from_fn(|i| pairs[i].0 as usize), std::array::from_fn(|i| pairs[i].1.max(0.)))
                 }
-            } else {
-                at = matrix.transform_point3(v.pos.into());
-                normal = matrix.transform_vector3(v.normal.into());
-            }
-            out.pos = at.into();
-            out.normal = normal.normalize_or_zero().extend(0.).into();
+                None => ([0; 4], [1., 0., 0., 0.]),
+            };
+            let same = out.last().is_some_and(|p| p.joints == joints && p.weights == weights);
+            let [x, y, z] = v.pos;
+            let [a, b, c] = v.normal;
+            out.push(Point { pos: [x, y, z, 1.], normal: [a, b, c, 0.], joints, weights, same });
         }
-        Ok(())
+        Ok(out)
+    }
+
+    fn pose(&mut self, globals: &[Mat4], palettes: &[Vec<Mat4>]) {
+        let alone = [globals[self.node] * self.local];
+        let bones: &[Mat4] = self.skin.map_or(&alone, |k| &palettes[k]);
+        let mut m = Columns::default();
+        for (out, p) in self.vertices.iter_mut().zip(&self.points) {
+            if !p.same {
+                m = Columns::default();
+                for (&j, &w) in p.joints.iter().zip(&p.weights).take_while(|x| *x.1 > 0.) {
+                    let bone = bones[j].to_cols_array_2d();
+                    for (m, b) in m.iter_mut().zip(&bone) {
+                        for (m, b) in m.iter_mut().zip(b) {
+                            *m += b * w;
+                        }
+                    }
+                }
+            }
+            let at = turn(&m, &p.pos);
+            out.pos = std::array::from_fn(|r| at[r] + m[3][r]);
+            let n = turn(&m, &p.normal);
+            let long = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            let k = if long > 0. { 1. / long.sqrt() } else { 0. };
+            out.normal = [n[0] * k, n[1] * k, n[2] * k, 0.];
+        }
     }
 }
 
@@ -129,6 +171,7 @@ impl Model {
         let mut this =
             Self { file: file.into(), data, parts: vec![], materials: vec![], skins, hips: 0, cloth: Cloth::default() };
         let m = &mut this.data;
+        let solid: Vec<_> = m.images.iter().map(|im| im.rgba.as_chunks::<4>().0.iter().all(|c| c[3] >= 250)).collect();
         for (i, im) in m.images.drain(..).enumerate() {
             let id = base + 1 + i as u32;
             ensure!(
@@ -160,8 +203,16 @@ impl Model {
             before = node;
             let (material, skin) = info.part(node, k)?;
             let look = info.materials.get(material).context("missing material")?;
+            let start = p.first_index as usize;
+            let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
             let name = m.nodes[node].name.to_lowercase();
-            let clear = look["alphaMode"] == "BLEND";
+            let factor =
+                [0, 1, 2, 3].map(|c| look["pbrMetallicRoughness"]["baseColorFactor"][c].as_f64().unwrap_or(1.) as f32);
+            // some floors and walls are marked as seen through, and nothing of them is: drawn as such they would cost
+            // what they hide, and no shadow would fall on them
+            let full = p.texture.is_none_or(|t| solid.get(t) == Some(&true))
+                && ix.iter().all(|&i| m.vertices.get(i as usize).is_some_and(|v| v.color[3] * factor[3] > 0.98));
+            let clear = look["alphaMode"] == "BLEND" && !full;
             let surface = match (actor, clear) {
                 (true, _) => Surface::Actor,
                 (_, true) if name.contains("add") || name.contains("light") => Surface::Additive,
@@ -175,12 +226,8 @@ impl Model {
                 moves |= animated[k];
                 up = m.nodes[k].parent;
             }
-            let start = p.first_index as usize;
-            let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
             let lo = *ix.iter().min().context("empty part")? as usize;
             let hi = *ix.iter().max().context("empty part")? as usize;
-            let factor =
-                [0, 1, 2, 3].map(|c| look["pbrMetallicRoughness"]["baseColorFactor"][c].as_f64().unwrap_or(1.) as f32);
             let vertices: Vec<_> = m
                 .vertices
                 .get(lo..=hi)
@@ -206,11 +253,18 @@ impl Model {
             let id = base + i as u32;
             let texture = p.texture.map_or(base, |t| base + 1 + t as u32);
             ensure!(scene::mesh(id, texture, surface, moves, &vertices, &indices), "Rejected mesh in {file}");
-            let source = if moves { (lo..=hi).collect() } else { vec![] };
+            let bones = skin.map(|k| this.skins[k].len());
+            let points = if moves { Part::points(&m.vertices[lo..=hi], bones)? } else { vec![] };
             let local =
                 if skin.is_none() && rest[node].determinant() != 0. { rest[node].inverse() } else { Mat4::IDENTITY };
+            let places = || m.vertices[lo..=hi].iter().map(|v| Vec3::from(v.pos));
+            let ball = (moves && skin.is_none()).then(|| {
+                let low = places().reduce(Vec3::min).unwrap_or_default();
+                let mid = (low + places().reduce(Vec3::max).unwrap_or_default()) * 0.5;
+                (mid, places().map(|v| v.distance(mid)).fold(0., f32::max))
+            });
             lists.push(indices);
-            this.parts.push(Part { id, node, surface, source, vertices, skin, local });
+            this.parts.push(Part { id, node, surface, points, vertices, skin, ball, local });
         }
         if !actor {
             this.clear_ring(loops, &lists)?;
@@ -227,6 +281,7 @@ impl Model {
             (clear, clear && !below, clear && !m.nodes[p.node].name.starts_with("world"), ring)
         });
         m.indices.clear();
+        m.vertices.clear();
         m.prims.clear();
         Ok(this)
     }
@@ -251,7 +306,7 @@ impl Model {
                 if *inside || name.starts_with("world") || name.starts_with("m05_") {
                     continue;
                 }
-                p.pose(&self.data, &globals, &palettes)?;
+                p.pose(&globals, &palettes);
                 *inside = list.as_chunks::<3>().0.iter().any(|t| {
                     let [a, b, c] = t.map(|i| Vec3::from(p.vertices[i as usize].pos));
                     // what lies on the floor is a part of it
@@ -278,7 +333,9 @@ impl Model {
     }
 
     fn globals<'a>(&self, clips: impl Iterator<Item = (&'a Clip, f32)>) -> Vec<Mat4> {
-        let mut nodes = self.data.nodes.clone();
+        // (without their names, which take longer to copy than all else)
+        let bare = |n: &model::Node| model::Node { name: String::new(), ..*n };
+        let mut nodes: Vec<_> = self.data.nodes.iter().map(bare).collect();
         for (clip, t) in clips {
             for ch in &clip.channels {
                 let (a, b, f) = model::sample_index(&ch.times, t);
@@ -293,15 +350,17 @@ impl Model {
         model::rest_globals(&nodes)
     }
 
-    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&str) -> bool) -> Result<()> {
+    fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&Part, &str) -> bool) -> Result<()> {
         let palettes = self.palettes(globals);
         let m = &self.data;
         for p in &mut self.parts {
-            if !shown(&m.nodes[p.node].name) {
+            if !shown(p, &m.nodes[p.node].name) {
                 continue;
             }
-            p.pose(m, globals, &palettes)?;
-            ensure!(p.source.is_empty() || scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
+            if !p.points.is_empty() {
+                p.pose(globals, &palettes);
+                ensure!(scene::mesh_move(p.id, &p.vertices), "Cannot move a mesh of {}", self.file);
+            }
             s.meshes.push(p.id);
         }
         Ok(())
@@ -321,18 +380,44 @@ impl Model {
             * Mat4::from_translation(Vec3::new(-hips.x, 0., -hips.z));
         globals.iter_mut().for_each(|g| *g = place * *g);
         self.cloth.swing(&self.data.nodes, &mut globals, s.tick);
-        self.move_parts(&globals, s, |name| {
+        self.move_parts(&globals, s, |_, name| {
             let name = name.trim_end_matches("Shape");
             let held = name.ends_with("bi_boR") || name.ends_with("lk_armsR");
             if name.starts_with("staff_") { free } else { !(held && free) }
         })
     }
 
-    fn arena(&mut self, s: &mut Scene, clips: &[String]) -> Result<()> {
+    fn arena(&mut self, s: &mut Scene, clips: &[String], view: &Eye) -> Result<()> {
         let seconds = s.tick as f32 / 60.;
         let on = clips.iter().filter_map(|n| self.data.clips.get(n)).map(|c| (c, seconds % c.duration.max(1. / 60.)));
         let globals = self.globals(on);
-        self.move_parts(&globals, s, |_| true)
+        // what moves (plants, flags) costs time even where nobody looks
+        self.move_parts(&globals, s, |p, _| p.ball.is_none_or(|b| view.sees(globals[p.node] * p.local, b)))
+    }
+}
+
+/// What the camera sees.
+struct Eye {
+    at: Vec3,
+    axes: [Vec3; 3],
+    /// Of half the picture's width and height, at a distance of one.
+    half: [f32; 2],
+}
+impl Eye {
+    fn new(s: &Scene, aspect: f32) -> Self {
+        let at = Vec3::from(s.eye);
+        let ahead = (Vec3::from(s.target) - at).normalize_or(Vec3::Z);
+        let side = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+        let high = (s.fov * 0.5).tan();
+        Self { at, axes: [side, side.cross(ahead), ahead], half: [high * aspect, high] }
+    }
+    fn sees(&self, place: Mat4, (mid, reach): (Vec3, f32)) -> bool {
+        let v = place.transform_point3(mid) - self.at;
+        let grown = [place.x_axis, place.y_axis, place.z_axis].map(|a| a.truncate().length());
+        let reach = reach * grown.into_iter().fold(0., f32::max);
+        let [x, y, z] = self.axes.map(|a| v.dot(a));
+        let within = |a: f32, half: f32| a.abs() - z * half <= reach * (1. + half * half).sqrt();
+        z > -reach && within(x, self.half[0]) && within(y, self.half[1])
     }
 }
 
@@ -357,6 +442,32 @@ fn spots(s: &mut Scene, list: &[(Vec3, f32, [f32; 3])]) {
     s.sparks = (!out.is_empty()).then(|| (GLOW, bytemuck::cast_slice(&out).to_vec()));
 }
 
+/// What the shadow's square is drawn around, as small as holds the shadows of all: each pixel in it costs the GPU nine
+/// looks at the shadow's picture. The engine's square reaches [`LEAST`] and half the points' distance from their middle.
+fn shaded(players: &[Player], toward: [f32; 3]) -> [[f32; 3]; 2] {
+    const LEAST: f32 = 2.9;
+    // the engine's picture lies across the light: `side` is level, `up` rises to it
+    let light = Vec3::from(toward).normalize();
+    let side = Vec3::new(light.z, 0., -light.x).normalize_or(Vec3::X);
+    let up = light.cross(side);
+    let (mut low, mut high) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+    for p in players {
+        // from the floor to over the head, as far around as a body reaches
+        for height in [0., p.height + 1.9] {
+            let at = Vec3::new(p.pos.x, height, p.pos.y);
+            let at = Vec2::new(at.dot(side), at.dot(up));
+            low = low.min(at - 1.15);
+            high = high.max(at + 1.15);
+        }
+    }
+    let mid = (low + high) * 0.5;
+    let more = ((high - low).max_element() * 0.5 - LEAST).max(0.);
+    // the point of the floor in the middle of that
+    let along = up.with_y(0.);
+    let mid = side * mid.x + along * (mid.y / along.length_squared().max(1e-6));
+    [(mid + side * more).into(), (mid - side * more).into()]
+}
+
 #[derive(Default)]
 pub struct View {
     slots: [Option<Model>; 5],
@@ -378,8 +489,8 @@ impl View {
         }
         entry.as_mut().context("Missing model")
     }
-    /// Holds everybody who is still in the match in the picture; it moves softly. Returns the corners of where they are.
-    fn follow(&mut self, s: &mut Scene, f: &Fight, aspect: f32) -> [[f32; 3]; 2] {
+    /// Holds everybody who is still in the match in the picture; it moves softly.
+    fn follow(&mut self, s: &mut Scene, f: &Fight, aspect: f32) {
         let there: Vec<Vec2> = f.players.iter().filter(|p| p.alive()).map(|p| p.pos).collect();
         let low = there.iter().copied().reduce(Vec2::min).unwrap_or_default();
         let high = there.iter().copied().reduce(Vec2::max).unwrap_or_default();
@@ -413,7 +524,6 @@ impl View {
         s.fov = 2. * now[3].atan();
         s.eye = [eye.x, up, eye.y];
         s.target = [mid.x, up + now[4] * eye.distance(mid), mid.y];
-        [[low.x, 0., low.y], [high.x, 0., high.y]]
     }
     pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
@@ -426,9 +536,6 @@ impl View {
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
         if matches!(g.page, Page::Select(_)) {
             s.meshes.push(WALL);
-        } else if !matches!(g.page, Page::Menu | Page::Clear | Page::Party) {
-            let arena = &data.arenas[g.stage()];
-            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops)?;
         }
         let mut points = [[0.; 3]; 2];
         let mut lights = vec![];
@@ -443,10 +550,10 @@ impl View {
                 let high = (a.height + b.height) * 0.28;
                 s.eye = [eye.x, 1.2 + 0.1 * (d - 3.7) + high, eye.y];
                 s.target = [mid.x, 1.02 + high, mid.y];
-                points = [[a.pos.x, 0., a.pos.y], [b.pos.x, 0., b.pos.y]];
             } else {
-                points = self.follow(&mut s, f, aspect);
+                self.follow(&mut s, f, aspect);
             }
+            points = shaded(&f.players, dir);
             // the places of a larger match before this one
             for (i, slot) in self.slots.iter_mut().enumerate().skip(1) {
                 if i > f.players.len() {
@@ -492,11 +599,35 @@ impl View {
             let yaw = g.time as f32 * 0.003;
             s.eye = [4.5 * yaw.sin(), 1.5, 4.5 * yaw.cos()];
         }
+        if !matches!(g.page, Page::Select(_) | Page::Menu | Page::Clear | Page::Party) {
+            let arena = &data.arenas[g.stage()];
+            let view = Eye::new(&s, aspect);
+            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops, &view)?;
+        }
         spots(&mut s, &lights);
         if matches!(g.page, Page::Battle | Page::Gallery) {
             s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.5, around: points });
         }
         scene::show(Some(s.clone()));
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_eye_sees_what_is_before_it() {
+        let mut s = Scene::new([0., 1., 5.], [0., 1., 0.], 0.6);
+        s.fov = 0.6;
+        let eye = Eye::new(&s, 1.6);
+        let sees = |x, y, z, reach| eye.sees(Mat4::from_translation(Vec3::new(x, y, z)), (Vec3::ZERO, reach));
+        assert!(sees(0., 1., 0., 0.1) && sees(2., 1., 0., 0.1) && sees(0., 2., 0., 0.1));
+        assert!(!sees(0., 1., 9., 1.) && !sees(4., 1., 0., 0.5) && !sees(0., 4., 0., 0.5));
+        // parts of it are in the picture
+        assert!(sees(4., 1., 0., 2.) && sees(0., 1., 6., 3.));
+        let large = Mat4::from_translation(Vec3::new(4., 1., 0.)) * Mat4::from_scale(Vec3::splat(4.));
+        assert!(eye.sees(large, (Vec3::ZERO, 0.5)));
     }
 }

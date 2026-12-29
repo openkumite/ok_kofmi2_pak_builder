@@ -2,11 +2,11 @@
 //! high and as wide as the window is, with the left and the right half at the window's sides.
 use crate::{
     COLUMNS, Catalog, FACES, Page, Session,
-    fight::{CLOCK, Fight, Mode, Note, POWER, Phase, STOCK},
+    fight::{CLOCK, Fight, Mode, Note, POWER, Phase, Player, STOCK},
     party::{self, Party, Row as Entry, Rule, Way},
 };
 use glam::{Vec2, Vec3};
-use kumite_sdk::{Align, Draw, Row, scene::Scene};
+use kumite_sdk::{Align, Draw, scene::Scene};
 use std::collections::HashMap;
 
 type Color = [u8; 4];
@@ -14,10 +14,13 @@ type Rect = [f32; 4];
 const WHITE: Color = [255; 4];
 const GREY: Color = [170, 172, 180, 255];
 const GOLD: Color = [255, 193, 69, 255];
-const DARK: Color = [5, 6, 10, 200];
 /// Of the four places.
 const SEATS: [Color; 4] = [[255, 130, 40, 255], [70, 165, 255, 255], [110, 230, 100, 255], [255, 120, 200, 255]];
 const HIGH: f32 = 448.;
+/// Where the life bars and the gauges of power are, and how far below the first life bar the second one is.
+const TOP: f32 = 18.;
+const BOTTOM: f32 = 406.;
+const LINE: f32 = 42.;
 
 /// The pictures by name: the texture and its size.
 pub type Art = HashMap<String, (u32, [f32; 2])>;
@@ -62,6 +65,55 @@ fn plate(id: usize) -> (char, Rect) {
         _ => [160., 224., 96., 32.],
     };
     ('a', at)
+}
+
+/// A letter of the disc's menus, cut from their words: the picture, where it is in it, and how far the next one is.
+/// All are 32 points high there, with the letter's own 18 in the middle.
+fn glyph(c: char) -> Option<(&'static str, Rect, f32)> {
+    let letter = |sheet, x: f32, line: f32| Some((sheet, [x - 1., 32. * line, 13., 32.], 12.));
+    let a = |x, line| letter("m_sta006", x, line);
+    let b = |x, line| letter("m_sta007", x, line);
+    match c {
+        'A' => a(68., 0.),
+        'B' => a(164., 4.),
+        'C' => a(80., 4.),
+        'D' => a(128., 3.),
+        'E' => a(116., 0.),
+        'F' => a(115., 1.),
+        'G' => a(110., 5.),
+        'H' => a(56., 6.),
+        'I' => Some(("m_sta006", [166., 0., 7., 32.], 6.)),
+        'J' => a(182., 5.),
+        'K' => a(50., 5.),
+        'L' => a(188., 0.),
+        'M' => a(104., 0.),
+        'N' => a(194., 2.),
+        'O' => a(140., 0.),
+        'P' => a(74., 2.),
+        'Q' => b(164., 0.),
+        'R' => a(80., 0.),
+        'S' => a(139., 1.),
+        'T' => a(46., 1.),
+        'U' => a(170., 2.),
+        'V' => a(175., 1.),
+        'W' => a(56., 0.),
+        'X' => letter("m_main006", 53., 6.),
+        'Y' => a(62., 5.),
+        'Z' => b(54., 5.),
+        '-' | '_' => a(116., 3.),
+        '/' => Some(("m_main005", [98., 96., 11., 32.], 10.)),
+        '?' => Some(("m_sta007", [169., 160., 14., 32.], 13.)),
+        '\'' => Some(("m_sta007", [125., 32., 6., 32.], 5.)),
+        ':' => Some(("g_meter003", [35., 80., 9., 32.], 8.)),
+        '0'..='9' => {
+            let d = f32::from(c as u8 - b'0');
+            Some(("g_meter003", [16. * (d % 8.), 48. + 32. * (d / 8.).floor(), 15., 32.], 14.))
+        }
+        '\u{25b3}' => Some(("m_chr003", [77., 96., 21., 32.], 21.)),
+        '\u{25a1}' => Some(("m_chr003", [98., 96., 21., 32.], 21.)),
+        '\u{25cb}' => Some(("m_chr003", [229., 64., 21., 32.], 21.)),
+        _ => None,
+    }
 }
 
 struct Screen<'a> {
@@ -114,16 +166,37 @@ impl Screen<'_> {
             at += from[2] * size;
         }
     }
-    fn text(&mut self, x: f32, y: f32, size: f32, align: Align, color: Color, text: impl Into<String>) {
-        self.out.push(Draw::Text {
-            text: text.into(),
-            at: [x * self.scale, y * self.scale],
-            size: size * self.scale,
-            align,
-            row: Row::Middle,
-            mono: false,
-            color,
-        });
+    /// Words in the letters of the disc's menus, around the height `y`. Where there is no letter, there is a space.
+    fn text(&mut self, x: f32, y: f32, size: f32, align: Align, color: Color, text: &str) {
+        let list = || text.chars().map(|c| c.to_ascii_uppercase());
+        let next = |c| if c == '.' { 8. } else { glyph(c).map_or(if c == '\u{d7}' { 20. } else { 8. }, |g| g.2) };
+        let wide = list().map(next).sum::<f32>() * size;
+        let mut x = match align {
+            Align::Left => x,
+            Align::Center => x - wide * 0.5,
+            Align::Right => x - wide,
+        };
+        let top = y - 16. * size;
+        for c in list() {
+            let mut part = |name: &str, from: Rect, dx: f32, dy: f32| {
+                self.draw(name, from, [x + dx * size, top + dy * size, from[2] * size, from[3] * size], color);
+            };
+            match c {
+                // the lower one of the two
+                '.' => part("g_meter003", [35., 97., 9., 10.], -1., 19.),
+                // it begins at the end of one line, and ends in the next
+                '\u{d7}' => {
+                    part("m_chr003", [250., 64., 6., 32.], 0., 0.);
+                    part("m_chr003", [0., 96., 13., 32.], 6., 0.);
+                }
+                _ => {
+                    if let Some((name, from, _)) = glyph(c) {
+                        part(name, from, -1., 0.);
+                    }
+                }
+            }
+            x += next(c) * size;
+        }
     }
     /// A fighter's name in the width `w`: from `x` on, or up to it.
     fn name(&mut self, id: usize, x: f32, y: f32, size: f32, right: bool) {
@@ -147,7 +220,7 @@ impl Screen<'_> {
     }
     /// The chrome over the top with the title, and the line of buttons at the bottom.
     /// `start`: where the title's pictures begin; their words stand at different places in them.
-    fn frame(&mut self, start: f32, title: &[(&str, Rect)], back: bool) {
+    fn frame(&mut self, start: f32, title: &[(&str, Rect)]) {
         let w = self.wide;
         self.fill([0., 0., w, 30.], [5, 6, 10, 190]);
         let mut x = 0.;
@@ -171,23 +244,30 @@ impl Screen<'_> {
         }
         self.fill([0., 412., w, 36.], [5, 6, 10, 190]);
         self.draw("m_main001", [2., 160., 12., 30.], [0., 398., w, 16.], WHITE);
-        let x = w * 0.5 - if back { 208. } else { 144. };
+    }
+    /// The disc's line of buttons.
+    fn buttons(&mut self, back: bool) {
+        let x = self.wide * 0.5 - if back { 208. } else { 144. };
         self.piece("m_main002", [0., 64., 256., 32.], x - 24., 415.);
         self.piece("m_main002", [0., 96., if back { 256. } else { 80. }, 32.], x + 232., 415.);
+    }
+    /// A steel plate from the window's side to `end`, with its hook.
+    fn steel(&mut self, y: f32, end: f32, high: f32) {
+        self.draw("m_main001", [40., 96., 24., 32.], [0., y, end - 160., high], WHITE);
+        self.draw("m_main001", [32., 96., 160., 32.], [end - 160., y, 160., high], WHITE);
     }
     fn menu(&mut self, g: &Session) {
         self.wall(g.time);
         let w = self.wide;
         self.glow("demo_logo", [0., 0., 256., 256.], [w - 400., 120., 370., 200.], 1.);
-        self.frame(-56., &[("m_main002", [0., 0., 256., 32.]), ("m_main002", [0., 32., 96., 32.])], false);
+        self.frame(-56., &[("m_main002", [0., 0., 256., 32.]), ("m_main002", [0., 32., 96., 32.])]);
+        self.buttons(false);
         let beat = 0.8 + 0.2 * (g.time as f32 * 0.1).sin();
         for (i, &(name, line, wide)) in LINES.iter().enumerate() {
             let on = i == g.cursor;
             let y = 88. + 38.5 * i as f32;
             let end = if on { 316. } else { 292. };
-            // a plate from the window's side, with its hook at the end
-            self.draw("m_main001", [40., 96., 24., 32.], [0., y, end - 160., 36.], WHITE);
-            self.draw("m_main001", [32., 96., 160., 32.], [end - 160., y, 160., 36.], WHITE);
+            self.steel(y, end, 36.);
             let blue = name == "m_main004";
             if on {
                 let from = if blue { [0., 64., 160., 48.] } else { [160., 64., 96., 32.] };
@@ -204,7 +284,8 @@ impl Screen<'_> {
     }
     fn select(&mut self, g: &Session, side: usize) {
         let title = [("m_chr003", [0., 0., 256., 32.]), ("m_chr003", [0., 32., 160., 32.])];
-        self.frame(-56., &title, false);
+        self.frame(-56., &title);
+        self.buttons(false);
         let who = g.picks[side];
         let left = if side == 0 { 28. } else { self.wide - 28. - COLUMNS as f32 * 62. };
         for (i, &id) in FACES.iter().enumerate() {
@@ -236,7 +317,8 @@ impl Screen<'_> {
     /// The stage itself is behind; its name, and all of them to choose from.
     fn stage(&mut self, data: &Catalog, g: &Session) {
         let w = self.wide;
-        self.frame(-56., &[("m_sta003", [0., 0., 256., 32.]), ("m_sta003", [0., 32., 96., 32.])], true);
+        self.frame(-56., &[("m_sta003", [0., 0., 256., 32.]), ("m_sta003", [0., 32., 96., 32.])]);
+        self.buttons(true);
         let id = &data.arenas[g.arena].id;
         let n: usize = id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(0);
         self.fill([0., 330., w, 68.], [5, 6, 10, 170]);
@@ -269,31 +351,31 @@ impl Screen<'_> {
                 Rule::Duel => ("m_main005", [0., 224., 192., 32.]),
             }
         };
-        self.frame(-14., &[title], false);
-        match p.phase {
-            party::Phase::Select | party::Phase::Battle => self.seats(p),
-            party::Phase::Waiting => {
-                let x = self.wide * 0.5;
-                self.fill([x - 190., 120., 380., 200.], DARK);
-                self.text(x, 156., 36., Align::Center, GOLD, format!("ROOM  {}", p.code()));
-                let here = format!("{} of {} players are here", p.connected.max(1), p.setup.humans);
-                self.text(x, 204., 20., Align::Center, WHITE, here);
-                self.text(x, 246., 15., Align::Center, GREY, p.server());
-                self.text(x, 290., 15., Align::Center, WHITE, "SELECT   leave");
-            }
-            party::Phase::Setup => self.setup(p, data),
+        if matches!(p.phase, party::Phase::Select | party::Phase::Battle) {
+            self.frame(-56., &[("m_chr003", [0., 0., 256., 32.]), ("m_chr003", [0., 32., 160., 32.])]);
+            return self.seats(p);
         }
+        self.frame(-14., &[title]);
+        if p.phase == party::Phase::Setup {
+            return self.setup(p, data);
+        }
+        let x = self.wide * 0.5;
+        self.text(x, 150., 1.6, Align::Center, WHITE, &format!("ROOM {}", p.code()));
+        let here = format!("{} OF {} PLAYERS ARE HERE", p.connected.max(1), p.setup.humans);
+        self.text(x, 210., 1., Align::Center, WHITE, &here);
+        self.text(x, 256., 0.75, Align::Center, GREY, &p.server());
+        self.text(x, 430., 1., Align::Center, WHITE, "SELECT-CANCEL");
     }
     fn setup(&mut self, p: &Party, data: &Catalog) {
-        let x = self.wide * 0.5;
+        let left = self.wide * 0.5 - 220.;
         let s = &p.setup;
         for (i, row) in p.rows().iter().enumerate() {
-            let y = 90. + 36. * i as f32;
+            let y = 84. + 38. * i as f32;
             let on = i == p.row;
-            self.fill([x - 240., y, 480., 33.], DARK);
+            let end = left + if on { 524. } else { 500. };
+            self.steel(y, end, 35.);
             if on {
-                self.glow("m_main003", [160., 64., 96., 32.], [x - 240., y, 480., 33.], 0.8);
-                self.fill([x - 240., y, 4., 33.], GOLD);
+                self.glow("m_main003", [160., 64., 96., 32.], [left - 130., y - 4., end - left + 70., 43.], 1.);
             }
             let (name, value) = match row {
                 Entry::Way => ("PLAY ON", ["THIS DEVICE", "HOST A ROOM", "JOIN A ROOM"][p.way as usize].to_owned()),
@@ -302,45 +384,53 @@ impl Screen<'_> {
                 Entry::Players if p.way == Way::Join => ("PLAYERS", format!("{} IN THE ROOM", s.humans)),
                 Entry::Players => {
                     let cpu = s.fighters - s.humans;
-                    let rest = if cpu > 0 { format!("  +  {cpu} CPU") } else { String::new() };
-                    ("PLAYERS", format!("{}{rest}", s.humans))
+                    ("PLAYERS", if cpu > 0 { format!("{} AND {cpu} CPU", s.humans) } else { s.humans.to_string() })
                 }
                 Entry::Arena => ("STAGE", crate::place(&data.arenas[s.arena].id)),
                 Entry::Code => ("ROOM CODE", p.code()),
                 Entry::Server => ("SERVER", p.server()),
-                Entry::Play => (["CHOOSE FIGHTERS", "OPEN THE ROOM", "JOIN THE ROOM"][p.way as usize], String::new()),
+                Entry::Play => (["CHARACTER SELECT", "OPEN THE ROOM", "JOIN THE ROOM"][p.way as usize], String::new()),
             };
-            self.text(x - 224., y + 17., 17., Align::Left, if on { GOLD } else { GREY }, name);
+            let (middle, color) = (y + 17., if on { WHITE } else { GREY });
+            self.text(left, middle, 0.9, Align::Left, color, name);
+            let at = left + 300.;
             if !matches!(row, Entry::Code | Entry::Server) {
-                self.text(x - 42., y + 17., 17., Align::Left, WHITE, value);
+                self.text(at, middle, 0.9, Align::Center, color, &value);
+                if on && *row != Entry::Play {
+                    for (x, from) in [(at - 136., 128.), (at + 104., 160.)] {
+                        self.piece("m_sta003", [from, 32., 32., 32.], x, y + 3.);
+                    }
+                }
                 continue;
             }
             // each letter apart: the digit being changed is marked
-            let long = value.chars().count().saturating_sub(26);
-            for (n, c) in value.chars().skip(long).enumerate() {
-                let at = x - 36. + 10.4 * n as f32;
-                let mark = on && p.caret() == Some(n);
-                if mark {
-                    self.fill([at - 6., y + 3., 12., 27.], GOLD);
+            let letters: Vec<_> = value.chars().collect();
+            let shown = &letters[letters.len().saturating_sub(26)..];
+            for (n, c) in shown.iter().enumerate() {
+                let x = at + 10.2 * (n as f32 - (shown.len() - 1) as f32 * 0.5);
+                let color = if on && p.caret() == Some(n) { GOLD } else { color };
+                self.text(x, middle, 0.72, Align::Center, color, &c.to_string());
+                if color == GOLD {
+                    self.fill([x - 5., y + 26., 10., 2.], GOLD);
                 }
-                self.text(at, y + 17., 17., Align::Center, if mark { [10, 10, 14, 255] } else { WHITE }, c);
             }
         }
-        let (hint, color) = if !p.note.is_empty() {
-            (p.note.chars().take(70).collect(), GOLD)
+        if !p.note.is_empty() {
+            let note: String = p.note.chars().take(60).collect();
+            self.text(self.wide * 0.5, 430., 0.8, Align::Center, GOLD, &note);
         } else if p.digit.is_some() {
-            ("left, right  digit      up, down  change      \u{d7}  done".to_owned(), WHITE)
+            let help = "LEFT/RIGHT-DIGIT   UP/DOWN-CHANGE   \u{d7}-OK";
+            self.text(self.wide * 0.5, 430., 0.8, Align::Center, WHITE, help);
         } else {
-            ("up, down  move      left, right  change      \u{d7}  confirm      SELECT  back".to_owned(), WHITE)
-        };
-        self.text(x, 389., 14., Align::Center, color, hint);
+            self.buttons(false);
+        }
     }
     fn seats(&mut self, p: &Party) {
         let s = &p.setup;
         let left = 28.;
         for (i, &id) in FACES.iter().enumerate() {
             let (column, row) = ((i % COLUMNS) as f32, (i / COLUMNS) as f32);
-            let at = [left + column * 62., 84. + row * 36.5, 60., 35.];
+            let at = [left + column * 62., 86. + row * 38.5, 60., 37.];
             let who: Vec<_> = (0..s.fighters).filter(|&k| p.picks[k].id == id).collect();
             let tint = if who.is_empty() { GREY } else { WHITE };
             self.draw("m_chr004", [column * 48., row * 32., 48., 32.], at, tint);
@@ -352,106 +442,78 @@ impl Screen<'_> {
             }
         }
         let x = left + COLUMNS as f32 * 62. + 14.;
-        let w = self.wide - x - 20.;
         for i in 0..s.fighters {
-            let y = 84. + 73. * i as f32;
-            let (pick, color) = (p.picks[i], SEATS[i]);
-            self.fill([x, y, w, 70.], DARK);
-            self.fill([x, y, 5., 70.], if s.rule == Rule::Teams { SEATS[i % 2] } else { color });
+            let y = 86. + 77. * i as f32;
+            let pick = p.picks[i];
             if let Some(k) = FACES.iter().position(|&f| f == pick.id) {
                 let from = [(k % COLUMNS) as f32 * 48., (k / COLUMNS) as f32 * 32., 48., 32.];
-                self.draw("m_chr004", from, [x + 12., y + 6., 90., 60.], WHITE);
+                self.draw("m_chr004", from, [x, y + 2., 105., 70.], WHITE);
             }
-            self.text(x + 112., y + 14., 16., Align::Left, color, seat(p, s.humans, i));
-            self.name(pick.id, x + 106., y + 20., 0.8, false);
-            let costume = ["NORMAL", "ANOTHER"][pick.costume];
-            let state = if p.ready[i] { ("READY", GOLD) } else { (costume, GREY) };
-            self.text(x + 112., y + 58., 14., Align::Left, state.1, state.0);
+            self.text(x + 116., y + 13., 0.9, Align::Left, SEATS[i], &seat(p, s.humans, i));
             if s.rule == Rule::Teams {
-                self.text(x + w - 10., y + 14., 13., Align::Right, SEATS[i % 2], ["TEAM 1", "TEAM 2"][i % 2]);
+                self.text(x + 172., y + 13., 0.7, Align::Left, SEATS[i % 2], ["TEAM 1", "TEAM 2"][i % 2]);
+            }
+            self.name(pick.id, x + 110., y + 22., 0.9, false);
+            if p.ready[i] {
+                // as the disc marks what is chosen, in blue or orange
+                let sheet = if i % 2 == 0 { "m_chr006b" } else { "m_chr006a" };
+                self.glow(sheet, [80. * pick.costume as f32, 64., 80., 32.], [x + 110., y + 48., 70., 28.], 1.);
+            } else {
+                let from = [48., 64. + 32. * pick.costume as f32, 80., 32.];
+                self.draw("m_chr002", from, [x + 110., y + 48., 70., 28.], GREY);
             }
         }
-        // the disc's own buttons
-        let help: [(Option<f32>, &str, f32); 4] = [
-            (None, "\u{d7}  ready", 70.),
-            (Some(99.), "costume, or not ready", 170.),
-            (Some(78.), "other CPU", 100.),
-            (None, "SELECT  back", 80.),
-        ];
-        let shown = help.iter().enumerate().filter(|&(i, _)| i != 2 || s.humans < s.fighters);
-        let mut at = self.wide * 0.5 - shown.clone().map(|(_, h)| h.2).sum::<f32>() * 0.5;
-        for (_, &(icon, text, wide)) in shown {
-            let mut x = at;
-            if let Some(u) = icon {
-                self.draw("m_chr003", [u, 100., 20., 22.], [x, 378., 17., 18.], WHITE);
-                x += 21.;
-            }
-            self.text(x, 387., 13., Align::Left, WHITE, text);
-            at += wide;
-        }
+        let cpu = if s.humans < s.fighters { "\u{25b3}-CPU   " } else { "" };
+        let help = format!("\u{25cb}\u{d7}-OK   \u{25a1}-COSTUME   {cpu}SELECT-CANCEL");
+        self.text(self.wide * 0.5, 430., 0.9, Align::Center, WHITE, &help);
     }
 
-    /// The state of three or four: two on each side of the clock, partners together.
+    /// The state of three or four, with the disc's own bars: two on each side, partners together.
     fn crowd(&mut self, party: &Party, f: &Fight) {
         let half = self.wide * 0.5;
-        let long = half - 96.;
-        self.piece("g_meter000", [0., 64., 160., 48.], half - 80., 12.);
-        self.clock(f, 18.);
-        for (i, p) in f.players.iter().enumerate() {
-            let (right, line) = if f.teams { (i % 2 == 1, i / 2) } else { (i >= 2, i % 2) };
-            let y = 8. + 41. * line as f32;
-            let x = if right { self.wide - long - 8. } else { 8. };
-            let color = SEATS[i];
-            self.fill([x, y, long, 38.], DARK);
-            self.fill([x, y, 4., 38.], if f.teams { SEATS[i % 2] } else { color });
-            let (life, bar) = (f32::from(p.life), long - 16.);
-            self.draw("g_meter000", [114., 4., 12., 17.], [x + 10., y + 1., bar, 17.], WHITE);
-            let part = |hp: u16| (bar - 4.) * f32::from(hp) / life;
-            let from = [20., 10., 60., 6.];
-            self.draw("g_meter003", from, [x + 12., y + 5., part(p.shown), 9.], [200, 30, 24, 255]);
-            let tint = if p.hp * 4 < p.life { [255, 96, 32, 255] } else { [250, 214, 40, 255] };
-            self.draw("g_meter003", from, [x + 12., y + 5., part(p.hp), 9.], tint);
-            self.text(x + 12., y + 28., 13., Align::Left, color, seat(party, f.humans, i));
-            self.name(p.fighter, x + 42., y + 17., 0.62, false);
-            for k in 0..2 {
-                let at = [x + long - 26. - 20. * k as f32, y + 18., 24., 16.];
-                self.draw("g_meter000", [160., 96., 48., 32.], at, WHITE);
-                if f.wins[f.side(i)] > k {
-                    self.glow("g_meter001", [0., 0., 48., 32.], at, 0.9);
-                }
-            }
-            if p.alive() {
-                // the stocks of power
-                for k in 0..POWER / STOCK {
-                    let full = f32::from(p.power.saturating_sub(k * STOCK).min(STOCK)) / f32::from(STOCK);
-                    let at = x + long - 108. + 20. * f32::from(k);
-                    self.fill([at, y + 25., 18., 6.], [40, 44, 56, 255]);
-                    let tint = if full >= 1. { GOLD } else { [40, 150, 255, 255] };
-                    self.fill([at, y + 25., 18. * full, 6.], tint);
-                }
-            } else {
-                self.text(x + long - 52., y + 28., 13., Align::Right, GOLD, "K.O.");
-            }
+        let place = |i: usize| if f.teams { (i % 2, i / 2) } else { (i / 2, i % 2) };
+        for i in 0..f.players.len() {
+            let (side, line) = place(i);
+            self.channel(side, TOP + LINE * line as f32, line > 0);
         }
+        for (i, p) in f.players.iter().enumerate() {
+            let (side, line) = place(i);
+            let right = side == 1;
+            let y = TOP + LINE * line as f32;
+            self.health(side, y, p);
+            let who = seat(party, f.humans, i);
+            let x = |x: f32| if right { self.wide - x } else { x };
+            let (tag, name, middle) = (x(12.), x(46.), x((half - 80.) * 0.5));
+            self.text(tag, y + 34., 0.75, if right { Align::Right } else { Align::Left }, SEATS[i], &who);
+            self.name(p.fighter, name, y + 22., 0.72, right);
+            if !f.teams || line == 0 {
+                self.wins(right, y, f.wins[f.side(i)]);
+            }
+            if !p.alive() {
+                for (from, dx) in [([0., 176., 96., 80.], -32.), ([96., 176., 80., 80.], 2.)] {
+                    self.draw("g_anno004", from, [middle + dx, y - 1., from[2] * 0.36, 29.], WHITE);
+                }
+            }
+            // the gauges in the same order at the bottom
+            let alone = !f.teams && right && f.players.len() == 3;
+            let y = if alone { BOTTOM } else { BOTTOM - 32. + 32. * line as f32 };
+            self.power(right, y, p.power, f.ticks);
+            let tag = if right { self.wide - 270. } else { 270. };
+            self.text(tag, y + 20., 0.7, if right { Align::Right } else { Align::Left }, SEATS[i], &who);
+            self.hits(right, 116. + 38. * line as f32, p.combo);
+        }
+        self.piece("g_meter000", [0., 64., 160., 48.], half - 80., TOP - 6.);
+        self.clock(f, TOP);
+        self.note(f, 196., |i| place(i).0 == 1);
     }
     /// Who is who, over their heads.
     fn tags(&mut self, scene: &Scene, party: &Party, f: &Fight, size: [f32; 2]) {
         for (i, p) in f.players.iter().enumerate().filter(|(_, p)| p.alive()) {
             let head = if p.action == crate::fight::Action::Down { 0.7 } else { 2.05 };
             let Some(c) = project(scene, Vec3::new(p.pos.x, p.height + head, p.pos.y), size) else { continue };
-            let d = 5. * self.scale;
-            self.out.push(Draw::Polygon {
-                corners: vec![[c.x - d, c.y - d], [c.x + d, c.y - d], [c.x, c.y + d * 0.6]],
-                color: SEATS[i],
-            });
-            let [x, y] = [c.x / self.scale, c.y / self.scale - 13.];
-            let text = seat(party, f.humans, i);
-            let w = text.len() as f32 * 8. + 8.;
-            self.fill([x - w * 0.5, y - 8., w, 15.], [5, 6, 10, 150]);
-            self.text(x, y, 12., Align::Center, SEATS[i], text);
-            if p.combo > 1 {
-                self.text(x, y - 18., 17., Align::Center, GOLD, format!("{} HITS", p.combo));
-            }
+            let [x, y] = [c.x / self.scale, c.y / self.scale];
+            self.draw("m_chr006", [128., 0., 32., 32.], [x - 16., y - 18., 32., 32.], SEATS[i]);
+            self.text(x, y - 14., 0.75, Align::Center, SEATS[i], &seat(party, f.humans, i));
         }
     }
     /// The time in the oval.
@@ -465,8 +527,7 @@ impl Screen<'_> {
     }
 
     /// `f`: how full a bar is that runs from the window's side to its middle, and empties to the middle.
-    fn life(&mut self, side: usize, f: f32, tint: Color) {
-        const Y: f32 = 18.;
+    fn life(&mut self, side: usize, y: f32, f: f32, tint: Color) {
         let long = self.wide * 0.5 - 80.;
         let from = long * (1. - f.clamp(0., 1.));
         // the last 112 points have the bend, what is before them is drawn as long as it must be
@@ -476,75 +537,94 @@ impl Screen<'_> {
                 let at = u + (start - a) / (b - a) * (v - u);
                 let src = [at, 0., v - at, 32.];
                 if side == 0 {
-                    self.draw("g_meter003", src, [start, Y, b - start, 32.], tint);
+                    self.draw("g_meter003", src, [start, y, b - start, 32.], tint);
                 } else {
-                    self.mirrored("g_meter003", src, [self.wide - b, Y, b - start, 32.], tint);
+                    self.mirrored("g_meter003", src, [self.wide - b, y, b - start, 32.], tint);
                 }
             }
         }
     }
-    fn bars(&mut self, f: &Fight, time: u32) {
-        const Y: f32 = 18.;
-        let w = self.wide;
-        let half = w * 0.5;
-        // life: the channel, high at the window's side and low at the clock
+    /// The channel of a life bar, high at the window's side and low at the clock; `on`: up to the middle, where no clock is.
+    fn channel(&mut self, side: usize, y: f32, on: bool) {
+        let (w, half) = (self.wide, self.wide * 0.5);
         let bend = half - 80. - 176.;
-        self.draw("g_meter000", [114., 0., 12., 32.], [0., Y, bend, 32.], WHITE);
-        self.piece("g_meter000", [128., 0., 112., 32.], bend, Y);
-        self.draw("g_meter000", [242., 0., 12., 32.], [bend + 112., Y, 66., 32.], WHITE);
-        self.draw("g_meter000", [242., 32., 12., 32.], [w - bend, Y, bend, 32.], WHITE);
-        self.piece("g_meter000", [128., 32., 112., 32.], w - bend - 112., Y);
-        self.draw("g_meter000", [114., 32., 12., 32.], [w - bend - 178., Y, 66., 32.], WHITE);
-        for (i, p) in f.players.iter().enumerate() {
-            let life = f32::from(p.life);
-            self.life(i, f32::from(p.shown) / life, [200, 30, 24, 255]);
-            let now = f32::from(p.hp) / life;
-            let tint = if now < 0.25 { [255, 96, 32, 255] } else { [250, 214, 40, 255] };
-            self.life(i, now, tint);
-        }
-        self.piece("g_meter000", [0., 64., 160., 48.], half - 80., Y - 6.);
-        // the clock in the oval
-        if f.mode == Mode::Practice {
-            self.glow("g_meter002", [64., 160., 64., 32.], [half - 32., Y + 4., 64., 32.], 1.);
+        let low = if on { 144. } else { 66. };
+        if side == 0 {
+            self.draw("g_meter000", [114., 0., 12., 32.], [0., y, bend, 32.], WHITE);
+            self.piece("g_meter000", [128., 0., 112., 32.], bend, y);
+            self.draw("g_meter000", [242., 0., 12., 32.], [bend + 112., y, low, 32.], WHITE);
         } else {
-            self.clock(f, Y);
+            self.draw("g_meter000", [242., 32., 12., 32.], [w - bend, y, bend, 32.], WHITE);
+            self.piece("g_meter000", [128., 32., 112., 32.], w - bend - 112., y);
+            self.draw("g_meter000", [114., 32., 12., 32.], [w - bend - 112. - low, y, low, 32.], WHITE);
         }
-        for (i, p) in f.players.iter().enumerate() {
-            let right = i == 1;
-            let x = |x: f32, wide: f32| if right { w - x - wide } else { x };
-            self.name(p.fighter, if right { w - 10. } else { 10. }, Y + 21., 0.8, right);
-            // a light for each round that is won
-            for k in 0..2 {
-                let at = [x(half - 130. - 40. * k as f32, 48.), Y + 27., 48., 32.];
-                self.draw("g_meter000", [160., 96., 48., 32.], at, WHITE);
-                if f.wins[i] > k {
-                    self.glow("g_meter001", [0., 0., 48., 32.], at, 0.9);
-                }
-            }
-            self.power(right, p.power, time);
-            if p.combo > 1 {
-                let digits = p.combo.to_string();
-                let mut at = if right { w - 86. - 40. * digits.len() as f32 } else { 20. };
-                for d in digits.bytes().map(|d| f32::from(d - b'0')) {
-                    let from = [32. * (d % 8.), 32. * (d / 8.).floor(), 32., 32.];
-                    self.glow("g_meter002", from, [at, 112., 40., 40.], 1.);
-                    at += 36.;
-                }
-                self.glow("g_meter002", [0., 64., 48., 32.], [at + 4., 112., 60., 40.], 1.);
+    }
+    fn health(&mut self, side: usize, y: f32, p: &Player) {
+        let life = f32::from(p.life);
+        self.life(side, y, f32::from(p.shown) / life, [200, 30, 24, 255]);
+        let now = f32::from(p.hp) / life;
+        let tint = if now < 0.25 { [255, 96, 32, 255] } else { [250, 214, 40, 255] };
+        self.life(side, y, now, tint);
+    }
+    /// A light for each round that is won.
+    fn wins(&mut self, right: bool, y: f32, wins: u8) {
+        for k in 0..2 {
+            let x = self.wide * 0.5 - 130. - 40. * f32::from(k);
+            let at = [if right { self.wide - x - 48. } else { x }, y + 27., 48., 32.];
+            self.draw("g_meter000", [160., 96., 48., 32.], at, WHITE);
+            if wins > k {
+                self.glow("g_meter001", [0., 0., 48., 32.], at, 0.9);
             }
         }
+    }
+    fn hits(&mut self, right: bool, y: f32, combo: u8) {
+        if combo < 2 {
+            return;
+        }
+        let digits = combo.to_string();
+        let mut at = if right { self.wide - 86. - 40. * digits.len() as f32 } else { 20. };
+        for d in digits.bytes().map(|d| f32::from(d - b'0')) {
+            let from = [32. * (d % 8.), 32. * (d / 8.).floor(), 32., 32.];
+            self.glow("g_meter002", from, [at, y, 40., 40.], 1.);
+            at += 36.;
+        }
+        self.glow("g_meter002", [0., 64., 48., 32.], [at + 4., y, 60., 40.], 1.);
+    }
+    fn note(&mut self, f: &Fight, y: f32, right: impl Fn(usize) -> bool) {
         if let Some((note, i, age)) = f.note {
             let from = match note {
                 Note::First => [80., 64., 176., 32.],
                 Note::Counter => [96., 32., 160., 32.],
             };
-            let at = if i == 0 { 14. } else { w - 14. - from[2] };
-            self.glow("g_meter002", from, [at, 156., from[2], 32.], f32::from(70 - age) / 20.);
+            let at = if right(i) { self.wide - 14. - from[2] } else { 14. };
+            self.glow("g_meter002", from, [at, y, from[2], 32.], f32::from(70 - age) / 20.);
         }
     }
+    fn bars(&mut self, f: &Fight, time: u32) {
+        let w = self.wide;
+        let half = w * 0.5;
+        for (i, p) in f.players.iter().enumerate() {
+            self.channel(i, TOP, false);
+            self.health(i, TOP, p);
+        }
+        self.piece("g_meter000", [0., 64., 160., 48.], half - 80., TOP - 6.);
+        // the clock in the oval
+        if f.mode == Mode::Practice {
+            self.glow("g_meter002", [64., 160., 64., 32.], [half - 32., TOP + 4., 64., 32.], 1.);
+        } else {
+            self.clock(f, TOP);
+        }
+        for (i, p) in f.players.iter().enumerate() {
+            let right = i == 1;
+            self.name(p.fighter, if right { w - 10. } else { 10. }, TOP + 21., 0.8, right);
+            self.wins(right, TOP, f.wins[i]);
+            self.power(right, BOTTOM, p.power, time);
+            self.hits(right, 112., p.combo);
+        }
+        self.note(f, 156., |i| i == 1);
+    }
     /// The gauge at the bottom, and the full stocks as a number in its oval.
-    fn power(&mut self, right: bool, power: u16, time: u32) {
-        const Y: f32 = 406.;
+    fn power(&mut self, right: bool, y: f32, power: u16, time: u32) {
         let w = self.wide;
         let max = power >= POWER;
         let part = if max { 1. } else { f32::from(power % STOCK) / f32::from(STOCK) };
@@ -553,25 +633,25 @@ impl Screen<'_> {
         // the fill grows from the oval on
         let full = 188. * part;
         if right {
-            self.draw("g_meter000", [194., 64., 30., 32.], [w - 266., Y, 30., 32.], WHITE);
-            self.draw("g_meter000", [2., 0., 12., 32.], [w - 236., Y, 140., 32.], WHITE);
-            self.draw("g_meter003", [208. - full, 32., full, 16.], [w - 64. - full, Y + 14., full, 16.], tint);
-            self.piece("g_meter000", [16., 0., 96., 32.], w - 96., Y);
+            self.draw("g_meter000", [194., 64., 30., 32.], [w - 266., y, 30., 32.], WHITE);
+            self.draw("g_meter000", [2., 0., 12., 32.], [w - 236., y, 140., 32.], WHITE);
+            self.draw("g_meter003", [208. - full, 32., full, 16.], [w - 64. - full, y + 14., full, 16.], tint);
+            self.piece("g_meter000", [16., 0., 96., 32.], w - 96., y);
         } else {
-            self.draw("g_meter000", [160., 64., 30., 32.], [236., Y, 30., 32.], WHITE);
-            self.draw("g_meter000", [98., 32., 12., 32.], [96., Y, 140., 32.], WHITE);
-            self.mirrored("g_meter003", [208. - full, 32., full, 16.], [64., Y + 14., full, 16.], tint);
-            self.piece("g_meter000", [0., 32., 96., 32.], 0., Y);
+            self.draw("g_meter000", [160., 64., 30., 32.], [236., y, 30., 32.], WHITE);
+            self.draw("g_meter000", [98., 32., 12., 32.], [96., y, 140., 32.], WHITE);
+            self.mirrored("g_meter003", [208. - full, 32., full, 16.], [64., y + 14., full, 16.], tint);
+            self.piece("g_meter000", [0., 32., 96., 32.], 0., y);
         }
         let n = f32::from(power / STOCK);
         let row = if max { 192. } else { 128. };
         let x = if right { w - 52. } else { 20. };
-        self.glow("g_meter002", [32. * n, row, 32., 32.], [x, Y, 32., 32.], 1.);
+        self.glow("g_meter002", [32. * n, row, 32., 32.], [x, y, 32., 32.], 1.);
         if max {
             self.draw(
                 "g_meter003",
                 [48., 80., 80., 16.],
-                [if right { w - 190. } else { 110. }, Y + 13., 80., 16.],
+                [if right { w - 190. } else { 110. }, y + 13., 80., 16.],
                 WHITE,
             );
         }
@@ -588,19 +668,10 @@ impl Screen<'_> {
         let (x, y) = (self.wide * 0.5, 170.);
         if f.paused {
             self.fill([0., 0., self.wide, HIGH], [0, 0, 0, 120]);
-            self.text(x, y + 20., 40., Align::Center, WHITE, "PAUSE");
-            self.text(
-                x,
-                y + 66.,
-                17.,
-                Align::Center,
-                GOLD,
-                if f.mode == Mode::Party {
-                    "START  resume       \u{d7}  restart       SELECT  leave"
-                } else {
-                    "START  resume       \u{d7}  restart       SELECT  main menu"
-                },
-            );
+            self.text(x, y + 20., 2., Align::Center, WHITE, "PAUSE");
+            let leave = if f.mode == Mode::Party { "CANCEL" } else { "MAIN MENU" };
+            let help = format!("START-CONTINUE   \u{d7}-RESTART   SELECT-{leave}");
+            self.text(x, y + 70., 0.9, Align::Center, WHITE, &help);
             return;
         }
         match f.phase {
@@ -666,17 +737,17 @@ impl Screen<'_> {
         let small = if f.finished() && matches!(f.phase, Phase::Result(45..)) {
             "PRESS START".into()
         } else if f.mode == Mode::Party && g.party.leaving > 0 {
-            "SELECT AGAIN: LEAVE THE ROOM".into()
+            "SELECT AGAIN-LEAVE THE ROOM".into()
         } else if f.mode == Mode::Party && g.party.stalled > 30 {
             "WAITING FOR THE OTHERS".into()
         } else if f.mode == Mode::Demo {
-            "DEMO   /   PRESS START".into()
+            "DEMO / PRESS START".into()
         } else if f.mode == Mode::Arcade {
             format!("{} / {}", g.bout + 1, crate::LADDER)
         } else {
             return;
         };
-        self.text(x, 432., 15., Align::Center, WHITE, small);
+        self.text(x, 432., 0.8, Align::Center, WHITE, &small);
     }
 }
 
@@ -715,15 +786,15 @@ pub fn draw(data: &Catalog, g: &Session, scene: &Scene, [w, h]: [f32; 2]) -> Vec
             let clips = &data.model(g.picks[0]).clips;
             let (name, frames) = &clips[g.clip];
             s.name(g.picks[0].id, 12., 10., 1.1, false);
-            s.text(20., 58., 15., Align::Left, GOLD, format!("{name}   {}/{}   {frames}", g.clip + 1, clips.len()));
+            let clip = format!("{name}   {}/{}   {frames}", g.clip + 1, clips.len());
+            s.text(20., 58., 0.8, Align::Left, GOLD, &clip);
             let length = (*frames as u32).max(1);
             s.fill([0., 408., s.wide, 4.], [20, 22, 30, 200]);
             s.fill([0., 408., s.wide * (g.time % length) as f32 / length as f32, 4.], GOLD);
-            let play = if g.paused { "play" } else { "pause" };
-            let help = format!(
-                "\u{25a1} \u{25b3}  motion       \u{d7}  {play}       \u{25cb}  stage       arrows  camera       START  back"
-            );
-            s.text(s.wide * 0.5, 430., 14., Align::Center, WHITE, help);
+            let play = if g.paused { "PLAY" } else { "PAUSE" };
+            let help =
+                format!("\u{25a1}\u{25b3}-MOTION   \u{d7}-{play}   \u{25cb}-STAGE   ARROWS-CAMERA   START-MAIN MENU");
+            s.text(s.wide * 0.5, 430., 0.8, Align::Center, WHITE, &help);
         }
         Page::Battle => s.battle(g, scene, [w, h]),
         Page::Party => s.party(g, data),
@@ -732,7 +803,7 @@ pub fn draw(data: &Catalog, g: &Session, scene: &Scene, [w, h]: [f32; 2]) -> Vec
             s.wall(g.time);
             s.name(id, x - plate(id).1[2] * 0.8, 130., 1.6, false);
             s.words(&[("g_anno004", [0., 0., 256., 64.]), ("g_anno004", [0., 64., 48., 64.])], x, 200., 1.);
-            s.text(x, 320., 18., Align::Center, WHITE, "PRESS START");
+            s.text(x, 320., 1., Align::Center, WHITE, "PRESS START");
         }
     }
     s.out
@@ -741,6 +812,15 @@ pub fn draw(data: &Catalog, g: &Session, scene: &Scene, [w, h]: [f32; 2]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_letter_is_in_the_pictures() {
+        for c in ('A'..='Z').chain('0'..='9').chain("-/?':\u{25b3}\u{25a1}\u{25cb}".chars()) {
+            let (sheet, [x, y, w, h], next) = glyph(c).unwrap_or_else(|| panic!("no letter {c}"));
+            let high = if matches!(sheet, "g_meter003" | "m_chr003") { 128. } else { 256. };
+            assert!(x >= 0. && y >= 0. && x + w <= 256. && y + h <= high && next > 4. && next <= w, "{c}");
+        }
+    }
 
     #[test]
     fn every_fighter_has_a_name() {
