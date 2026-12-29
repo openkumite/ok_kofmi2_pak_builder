@@ -183,7 +183,7 @@ impl Screen<'_> {
             };
             match c {
                 // the lower one of the two
-                '.' => part("g_meter003", [35., 97., 9., 10.], -1., 17.),
+                '.' => part("g_meter003", [35., 97., 9., 10.], -1., 19.),
                 // it begins at the end of one line, and ends in the next
                 '\u{d7}' => {
                     part("m_chr003", [250., 64., 6., 32.], 0., 0.);
