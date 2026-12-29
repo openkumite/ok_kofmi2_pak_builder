@@ -28,18 +28,23 @@ fights), and a gallery of every motion.
 | Throw | near, forward or back with I or K |
 | Run, step back | forward or back twice |
 
-Special moves are the disc's own commands: quarter circles, charges, follow-ups. Super moves take one of the three stocks of
-power.
+Let go of up at once for a short jump; both jumps go further from a run. Special moves are the disc's own commands: quarter
+circles, charges, follow-ups. Super moves take one to three stocks of power.
+
+On a phone or tablet the touch pad works in the menus as in a fight.
 
 ## From the disc, and not
 
 - **From the disc**: each command and its motion; when a move hits, for how much, where, and how it is guarded; how far it
-  carries; when the next may start; the staggers, guards and falls; the sounds.
-- **Estimated**: the life total, reach, the speed of walking and jumping, power, projectiles (drawn as light), the
-  computer's play, and which of the common sounds are for hits and guards. Which commands are grabs is told by their looks,
-  so a counter may pass for one.
+  carries; when the next may start; the staggers, guards and falls; each fighter's life, speed and jumps; what a super
+  costs and a hit gives; how a combo's damage falls and a counter's grows; how hair and clothes hang and swing; the bars,
+  menus, names and announcements; the sounds.
+- **Estimated**: reach, projectiles (drawn as light), the places of the pictures on the screen, the computer's play, and
+  which of the common sounds are for hits and guards. Which commands are grabs is told by their looks, so a counter may pass
+  for one.
 - **Left out**: the other colors, voices, the effects' models, commands of a fighter's special states, two scenes of the
-  challenges without a ring, and loose things in arenas (curtains, statues, birds) that the game's program puts in place.
+  challenges without a ring, and the loose things in arenas (pillars and walls that break, windmills) that the game's
+  program puts in place.
 
 ## The project
 

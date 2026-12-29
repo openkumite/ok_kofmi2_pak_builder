@@ -6,13 +6,33 @@ use std::collections::HashMap;
 pub struct Fighter {
     pub name: String,
     pub costumes: Vec<Costume>,
+    #[serde(default)]
+    pub body: Body,
     pub commands: Vec<Command>,
     pub motions: HashMap<u16, Motion>,
+}
+/// In cm and ticks.
+#[derive(Deserialize)]
+pub struct Body {
+    pub life: u16,
+    /// Running is twice this, walking half.
+    pub speed: f32,
+    /// Forward and up at the start, and what pulls down: a jump, a short one, a short one from a run, one from a run.
+    pub jumps: [[f32; 3]; 4],
+}
+impl Default for Body {
+    fn default() -> Self {
+        Self { life: 200, speed: 5., jumps: [[5.5, 18., 0.35], [5., 15., 0.35], [9., 15., 0.35], [10., 18., 0.35]] }
+    }
 }
 #[derive(Deserialize)]
 pub struct Costume {
     pub file: String,
     pub clips: Vec<(String, f32)>,
+    #[serde(default)]
+    pub cloth: Vec<crate::cloth::Item>,
+    #[serde(default)]
+    pub balls: Vec<crate::cloth::Ball>,
 }
 #[derive(Deserialize)]
 pub struct Command {
@@ -23,6 +43,9 @@ pub struct Command {
     /// Direction on a number pad for a fighter who looks right, buttons, flags (1: held).
     pub steps: Vec<(u8, u16, u16)>,
     pub motion: u16,
+    /// Stocks of power.
+    #[serde(default)]
+    pub cost: u16,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -34,6 +57,8 @@ pub struct Motion {
     pub reaction: u8,
     pub damage: u16,
     pub knock: u16,
+    /// What the attacker's gauge gains.
+    pub power: u16,
     /// From this frame, before that one, with these limbs.
     pub hits: Vec<(u16, u16, u32)>,
     /// How far forward the hips are at each frame (cm).
@@ -173,11 +198,11 @@ impl Fighter {
     /// The command of these buttons: the one with most steps and buttons. `during`: the command that runs now.
     /// shortcut: commands with buttons in the middle and those of the program's own states (from 128 on) are left out;
     /// add them when a fighter is found to need one.
-    pub fn find(&self, stick: &History, buttons: u16, during: Option<u8>, supers: bool) -> Option<&Command> {
+    pub fn find(&self, stick: &History, buttons: u16, during: Option<u8>, stocks: u16) -> Option<&Command> {
         self.commands
             .iter()
             .filter(|c| c.after == 255 || during == Some(c.after))
-            .filter(|c| supers || !c.is_super())
+            .filter(|c| c.cost <= stocks)
             .filter(|c| {
                 let (last, before) = c.steps.split_last().map_or((0, &[][..]), |(l, b)| (l.1, b));
                 last != 0 && buttons & last == last && before.iter().all(|s| s.1 == 0) && stick.matches(&c.steps)
@@ -187,9 +212,6 @@ impl Fighter {
 }
 
 impl Command {
-    pub fn is_super(&self) -> bool {
-        self.class >= 20
-    }
     /// A grab: a half circle or more whose motion has no hits and no effect of its own.
     /// shortcut: told by its looks, so a counter may pass for one; read it from the program's functions when they are decoded.
     pub fn grabs(&self, m: &Motion) -> bool {

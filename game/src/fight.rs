@@ -1,21 +1,23 @@
 //! Local 60 Hz matches. Both players are resolved against the same positions, so attacks can trade.
 //!
 //! The disc says what a command starts, when and for how much it hits, how it is guarded, how far it carries, and how long
-//! staggers last (their motions' lengths). Estimated here: the life total, reach, walking and jumping, the power gauge,
-//! projectiles, and which moves may interrupt which.
+//! staggers last (their motions' lengths), each fighter's life, speed and jumps, what a super costs and how a combo's
+//! damage falls. Estimated here: reach, projectiles, what a guarded hit gives, and which moves may interrupt which.
 use crate::moves::{Fighter, HK, HP, History, LK, LP, Motion, shared as m};
 use glam::Vec2;
 use kumite_sdk::{Input, Key, button::*};
 
 pub const CLOCK: u16 = 60 * 60;
-pub const LIFE: u16 = 200;
 pub const POWER: u16 = 300;
-const STOCK: u16 = 100;
+pub const STOCK: u16 = 100;
 const READY: u16 = 90;
 pub const RADIUS: f32 = 5.2;
-const FAR: f32 = 5.;
+/// How far apart the players can be.
+const FAR: f32 = 10.;
 const APART: f32 = 0.62;
-const GRAVITY: f32 = 0.0083;
+/// A combo's first, second.. different move does this much of its damage.
+const SCALE: [f32; 5] = [1., 0.85, 0.7, 0.55, 0.4];
+const COUNTER: f32 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -54,6 +56,7 @@ struct Choice {
     motion: u16,
     class: u8,
     id: Option<u8>,
+    cost: u16,
     follows: bool,
     buttons: u16,
     grab: bool,
@@ -66,13 +69,22 @@ pub struct Player {
     /// Above the floor.
     pub height: f32,
     pub face: Vec2,
+    /// In tenths, as damage is.
     pub hp: u16,
+    pub life: u16,
+    /// The life that the bar still shows.
+    pub shown: u16,
     pub power: u16,
     pub action: Action,
     pub motion: u16,
     pub frame: u16,
     pub combo: u8,
     chain: u8,
+    /// The moves of the combo.
+    used: Vec<u16>,
+    /// The jump: over which way, from a run.
+    leap: (f32, bool),
+    pull: f32,
     rise: f32,
     drift: Vec2,
     push: Vec2,
@@ -90,19 +102,25 @@ pub struct Player {
 }
 
 impl Player {
-    fn new(fighter: usize, x: f32) -> Self {
+    fn new(all: &[Fighter], fighter: usize, x: f32) -> Self {
+        let life = all[fighter].body.life * 10;
         Self {
             fighter,
             pos: Vec2::new(x, 0.),
             height: 0.,
             face: Vec2::new(-x.signum(), 0.),
-            hp: LIFE,
+            hp: life,
+            life,
+            shown: life,
             power: 0,
             action: Idle,
             motion: m::STANCE,
             frame: 0,
             combo: 0,
             chain: 0,
+            used: vec![],
+            leap: (0., false),
+            pull: 0.,
             rise: 0.,
             drift: Vec2::ZERO,
             push: Vec2::ZERO,
@@ -151,6 +169,7 @@ impl Player {
     fn launch(&mut self, up: f32, push: Vec2, hard: bool) {
         self.start(Launched, m::FALL[usize::from(hard)]);
         self.rise = up;
+        self.pull = 0.0083;
         self.drift = push;
         self.push = Vec2::ZERO;
         self.juggled += 1;
@@ -158,13 +177,13 @@ impl Player {
 
     fn choose(&self, f: &Fighter, near: bool) -> Option<Choice> {
         let (buttons, way) = (self.pressed.0, self.stick.now());
-        let plain = |motion| Choice { motion, class: 0, id: None, follows: false, buttons, grab: false };
+        let plain = |motion| Choice { motion, class: 0, id: None, cost: 0, follows: false, buttons, grab: false };
         let first = [LP, HP, LK, HK].iter().position(|b| buttons & b != 0)? as u16;
         let blow = buttons & (HP | HK) == HP | HK;
         if self.airborne() {
             return Some(plain(if blow { m::BLOW[1] } else { m::AIR + first }));
         }
-        let command = f.find(&self.stick, buttons, self.id, self.power >= STOCK);
+        let command = f.find(&self.stick, buttons, self.id, self.power / STOCK);
         let throws = near && matches!(way, 4 | 6) && buttons & (HP | HK) != 0;
         if let Some(c) = command.filter(|c| !throws || c.steps.len() > 1) {
             let grab = c.grabs(f.motion(c.motion));
@@ -172,6 +191,7 @@ impl Player {
                 motion: c.motion,
                 class: c.class.max(1),
                 id: Some(c.id),
+                cost: c.cost,
                 follows: c.after != 255,
                 buttons,
                 grab,
@@ -255,9 +275,7 @@ impl Player {
             if c.class > 7 {
                 self.stick.clear();
             }
-            if c.class >= 20 {
-                self.power -= STOCK;
-            }
+            self.power = self.power.saturating_sub(c.cost * STOCK);
         }
         let now = f.motion(self.motion);
         let over = self.frame >= now.frames.max(1);
@@ -274,16 +292,27 @@ impl Player {
         match self.action {
             Jump | AirAttack | Launched => {
                 if self.motion == m::JUMP[0] {
-                    if self.frame >= 3 {
-                        let flips = self.drift != Vec2::ZERO;
-                        self.start(Jump, m::JUMP[if flips { 3 } else { 1 }]);
-                        self.rise = 0.158;
+                    // let go before the feet leave the floor, it is a short one
+                    if self.frame >= 4 {
+                        let (over, ran) = self.leap;
+                        let short = self.stick.now() < 7;
+                        let [forward, up, pull] = f.body.jumps[match (ran, short) {
+                            (false, false) => 0,
+                            (false, true) => 1,
+                            (true, true) => 2,
+                            (true, false) => 3,
+                        }];
+                        self.start(Jump, m::JUMP[if over != 0. { 3 } else { 1 }]);
+                        self.drift = self.face * (over * forward * if over < 0. { 0.0075 } else { 0.01 });
+                        // up * n - 1.5 * pull * n * n after n ticks
+                        self.pull = pull * 0.03;
+                        self.rise = up * 0.01 - self.pull * 0.5;
                     }
                     return;
                 }
                 self.pos += self.drift;
                 self.height += self.rise;
-                self.rise -= GRAVITY;
+                self.rise -= self.pull;
                 if self.motion == m::JUMP[1] && self.rise < 0. {
                     self.start(Jump, m::JUMP[2]);
                 }
@@ -323,8 +352,7 @@ impl Player {
                     self.set(Guard, m::GUARD[if way <= 3 { 2 } else { 0 }]);
                 } else if way >= 7 {
                     let x = [-1., 0., 1.][usize::from(way - 7)];
-                    let speed = if self.action == Run { 0.085 } else { 0.055 };
-                    self.drift = self.face * (x * speed);
+                    self.leap = (x, self.action == Run && x > 0.);
                     self.start(Jump, m::JUMP[0]);
                 } else if way <= 3 {
                     self.set(Crouch, m::CROUCH);
@@ -332,10 +360,10 @@ impl Player {
                     self.start(Dodge, m::BACKSTEP);
                 } else if way == 6 && (self.action == Run || self.stick.twice(6)) {
                     self.set(Run, m::RUN);
-                    self.pos += self.face * 0.07;
+                    self.pos += self.face * (f.body.speed * 0.02);
                 } else if way != 5 {
                     self.set(Walk, m::WALK[usize::from(back)]);
-                    self.pos += self.face * if back { -0.018 } else { 0.024 };
+                    self.pos += self.face * (f.body.speed * if back { -0.005 } else { 0.005 });
                 } else {
                     self.set(Idle, m::STANCE);
                 }
@@ -367,6 +395,11 @@ pub struct Impact {
     pub age: u8,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    First,
+    Counter,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Ready(u16),
     Play,
@@ -384,6 +417,9 @@ pub struct Fight {
     pub time: u16,
     pub paused: bool,
     pub impact: Option<Impact>,
+    /// What to tell about whose last hit, and since when.
+    pub note: Option<(Note, usize, u8)>,
+    first: bool,
     pub round: u16,
     pub ticks: u32,
     /// Sounds to play now: whose (none: the common ones) and which.
@@ -410,10 +446,10 @@ const GUARDED: u16 = 7;
 const STRUCK: [u16; 3] = [13, 14, 15];
 
 impl Fight {
-    pub fn new(mode: Mode, ids: [usize; 2]) -> Self {
+    pub fn new(all: &[Fighter], mode: Mode, ids: [usize; 2]) -> Self {
         Self {
             mode,
-            players: [Player::new(ids[0], -1.2), Player::new(ids[1], 1.2)],
+            players: [Player::new(all, ids[0], -1.2), Player::new(all, ids[1], 1.2)],
             line: Vec2::X,
             shots: vec![],
             phase: if mode == Mode::Practice { Phase::Play } else { Phase::Ready(READY) },
@@ -421,6 +457,8 @@ impl Fight {
             time: CLOCK,
             paused: false,
             impact: None,
+            note: None,
+            first: false,
             round: 1,
             ticks: 0,
             cues: vec![],
@@ -433,7 +471,8 @@ impl Fight {
         }
     }
     pub fn winner(&self) -> Option<usize> {
-        let [a, b] = [self.players[0].hp, self.players[1].hp];
+        // the shares of what each had
+        let [a, b] = [0, 1].map(|i| u32::from(self.players[i].hp) * u32::from(self.players[1 - i].life));
         (a != b).then_some(usize::from(a < b))
     }
     pub fn finished(&self) -> bool {
@@ -474,14 +513,23 @@ impl Fight {
             let list: Vec<Choice> = f
                 .commands
                 .iter()
-                .filter(|c| c.after == 255 && (power >= STOCK || !c.is_super()))
+                .filter(|c| c.after == 255 && c.cost <= power / STOCK)
                 .filter(|c| !far || f.motion(c.motion).effect.is_some())
                 .map(|c| {
                     let grab = c.grabs(f.motion(c.motion));
-                    Choice { motion: c.motion, class: c.class.max(1), id: Some(c.id), follows: false, buttons: 0, grab }
+                    Choice {
+                        motion: c.motion,
+                        class: c.class.max(1),
+                        id: Some(c.id),
+                        cost: c.cost,
+                        follows: false,
+                        buttons: 0,
+                        grab,
+                    }
                 })
                 .collect();
-            let plain = |motion| Choice { motion, class: 0, id: None, follows: false, buttons: 0, grab: false };
+            let plain =
+                |motion| Choice { motion, class: 0, id: None, cost: 0, follows: false, buttons: 0, grab: false };
             let pick = self.random(list.len().max(1) as u32 * 2) as usize;
             let normal = plain(m::STAND + self.random(8) as u16);
             let choice = list.get(pick).copied().or((!far).then_some(normal));
@@ -546,11 +594,27 @@ impl Fight {
         }
         // a plain throw's own number is not its whole harm
         let damage = if grab { hit.damage.max(15) } else { hit.damage };
-        b.hp = b.hp.saturating_sub(damage);
+        let counter = !grab && matches!(b.action, Attack | AirAttack);
+        let a = &mut self.players[i];
+        a.combo = if a.used.is_empty() { 1 } else { a.combo.saturating_add(1) };
+        a.chain = 60;
+        let nth = a.used.iter().position(|&u| u == motion).unwrap_or_else(|| {
+            a.used.push(motion);
+            a.used.len() - 1
+        });
+        a.power = (a.power + hit.power).min(POWER);
+        let part = SCALE[nth.min(4)] * if counter { COUNTER } else { 1. };
+        let tenths = ((f32::from(damage) * 10. * part) as u16).max(u16::from(damage > 0));
+        if !self.first || counter {
+            self.note = Some((if self.first { Note::Counter } else { Note::First }, i, 0));
+        }
+        self.first = true;
+        let b = &mut self.players[j];
+        b.hp = b.hp.saturating_sub(tenths);
         if self.mode == Mode::Practice {
             b.hp = b.hp.max(1);
         }
-        b.power = (b.power + damage / 2).min(POWER);
+        b.power = (b.power + tenths / 20).min(POWER);
         let crouched = b.action == Crouch;
         let hard = hit.reaction >= 28;
         if b.hp == 0 || b.airborne() || hit.reaction > 20 || grab {
@@ -571,10 +635,6 @@ impl Fight {
         }
         self.freeze = if damage >= 14 { 9 } else { 6 };
         self.cues.push((None, STRUCK[usize::from(damage >= 8) + usize::from(damage >= 14)]));
-        let a = &mut self.players[i];
-        a.power = (a.power + damage).min(POWER);
-        a.combo = if a.chain > 0 { a.combo.saturating_add(1) } else { 1 };
-        a.chain = 45;
         Event::Hit(j)
     }
 
@@ -656,8 +716,8 @@ impl Fight {
         event
     }
 
-    fn next_round(&mut self) {
-        let mut next = Self::new(self.mode, [self.players[0].fighter, self.players[1].fighter]);
+    fn next_round(&mut self, all: &[Fighter]) {
+        let mut next = Self::new(all, self.mode, [self.players[0].fighter, self.players[1].fighter]);
         next.wins = self.wins;
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
@@ -691,7 +751,7 @@ impl Fight {
         }
         if self.paused {
             if key(Key::Button(2)) {
-                *self = Self::new(self.mode, [self.players[0].fighter, self.players[1].fighter]);
+                *self = Self::new(all, self.mode, [self.players[0].fighter, self.players[1].fighter]);
             }
             return Event::None;
         }
@@ -700,6 +760,15 @@ impl Fight {
             h.age += 1;
             if h.age >= 15 {
                 self.impact = None
+            }
+        }
+        self.note = self.note.filter(|n| n.2 < 70).map(|(n, i, age)| (n, i, age + 1));
+        for i in 0..2 {
+            // the bar waits for the end of a combo
+            let open = self.players[1 - i].used.is_empty();
+            let p = &mut self.players[i];
+            if open || p.hp == 0 {
+                p.shown = p.shown.saturating_sub(12).max(p.hp);
             }
         }
         let playing = match self.phase {
@@ -714,7 +783,7 @@ impl Fight {
                 self.phase = Phase::Result(n.saturating_add(1));
                 if n >= 190 {
                     if !self.finished() {
-                        self.next_round();
+                        self.next_round(all);
                         return Event::None;
                     } else if self.mode == Mode::Demo {
                         return Event::Leave;
@@ -762,6 +831,7 @@ impl Fight {
             let b = &self.players[1 - i];
             let danger = (between.length() < 2.4 && matches!(b.action, Attack | AirAttack))
                 || self.shots.iter().any(|s| s.owner != i && s.pos.distance(self.players[i].pos) < 1.5);
+            let over = b.free() || (b.action == Down && m::RISE.contains(&b.motion));
             let was = (self.players[i].motion, self.players[i].class);
             let p = &mut self.players[i];
             let f = &all[p.fighter];
@@ -769,6 +839,9 @@ impl Fight {
             p.chain = p.chain.saturating_sub(1);
             if p.chain == 0 {
                 p.combo = 0;
+            }
+            if over {
+                p.used.clear();
             }
             if p.class >= 20 && was.1 < 20 {
                 self.freeze = 20;
@@ -787,7 +860,8 @@ impl Fight {
         if self.mode == Mode::Practice {
             self.quiet = self.quiet.saturating_add(1);
             if self.quiet > 120 {
-                self.players[1].hp = LIFE;
+                self.players[1].hp = self.players[1].life;
+                self.players[1].shown = self.players[1].life;
                 self.players[0].power = POWER;
             }
         } else {
