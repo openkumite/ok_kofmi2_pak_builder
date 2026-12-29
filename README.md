@@ -16,8 +16,9 @@ use. It takes about 875 MB; without the music, about 600 MB.
 
 ## The game
 
-All 38 fighters with both costumes, 33 arenas, the disc's music and sounds. VS CPU, VS PLAYER, PRACTICE, ARCADE (eight
-fights), and a gallery of every motion.
+All 38 fighters with both costumes, 33 arenas, the disc's music and sounds. STORY (eight fights), SINGLE PLAY
+against the computer, SINGLE VS for two, PARTY SINGLE VS (free for all) and PARTY TEAM VS (2 vs 2) for up to four, NETWORK
+MATCH, PRACTICE, and PROFILE, a gallery of every motion.
 
 | | Keyboard |
 | --- | --- |
@@ -32,6 +33,34 @@ Let go of up at once for a short jump; both jumps go further from a run. Special
 circles, charges, follow-ups. Super moves take one to three stocks of power.
 
 On a phone or tablet the touch pad works in the menus as in a fight.
+
+## Multiplayer
+
+PARTY SINGLE VS is free for all with three or four, PARTY TEAM VS is players 1 and 3 against 2 and 4; NETWORK MATCH is
+either of them, or 1 vs 1, between devices. The computer plays the empty places. On one device each player needs a gamepad;
+two can share a keyboard.
+
+Each fighter faces the nearest opponent and changes to another one between moves. Blows hit every opponent they reach, not
+a partner. After six hits nobody can go on with a combo until the one who was hit is up again. The last side standing wins
+the round, and two rounds the match. The disc has only matches of two at a time, so these rules, the camera and the display
+are this pak's own.
+
+Up to four devices can play in a room. They meet through a [matchbox](https://github.com/johanhelsing/matchbox) server,
+which one of you has to run:
+
+```sh
+cargo install matchbox_server
+matchbox_server 0.0.0.0:3536
+```
+
+One player chooses HOST A ROOM and tells the others the code. They choose JOIN A ROOM, the same number of players and the
+same code. All enter the address of the computer with the server under SERVER: confirm the row, then left and right pick a
+digit and up and down change it. With a keyboard you can type a name such as `wss://example.org` instead. Everybody needs
+the same version of OpenKumite and the same pak.
+
+Without a relay server, this works in a local network and may fail between two homes. The pads arrive five ticks late, about
+0.08 s, and a slow connection makes the match wait. Nobody can pause a room: press SELECT twice to leave it, which ends the
+match for all.
 
 ## From the disc, and not
 
