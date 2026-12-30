@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "kofmi2_pak"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "ok_kofmi2_pak_builder"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "kumite_pak",
