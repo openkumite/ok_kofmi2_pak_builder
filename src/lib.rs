@@ -1,7 +1,8 @@
 //! The CLI and OpenKumite's installable module share one disc-to-pak pipeline.
 use anyhow::{Context, Result, ensure};
+use ok_converter_common::disc::Disc;
 use ok_kofmi2_converter::pack;
-use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
+use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources, Vfs};
 
 const LOGIC: &[u8] = include_bytes!("../logic/kofmi2.wasm");
 const MUSIC_BYTES: u64 = 282_000_000;
@@ -10,7 +11,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "The King of Fighters: Maximum Impact 2",
     version: env!("CARGO_PKG_VERSION"),
-    data: 1,
+    data: 2,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
@@ -36,6 +37,11 @@ fn destination(path: &str) -> Option<String> {
     }
 }
 
+/// The disc's files as the game's logic reads them, without the parts to `skip` (`pack::OPTIONAL`).
+pub fn convert(disc: &Disc, job: &Job, to: &dyn Vfs, skip: &[&str]) -> Result<()> {
+    pack::convert(&job.ctx(&Renamed { to, name: &destination }), disc.data()?, skip)
+}
+
 impl PakBuilder for Kofmi2 {
     fn games(&self) -> &'static [Game] {
         &[GAME]
@@ -52,9 +58,8 @@ impl PakBuilder for Kofmi2 {
         let skip: Vec<_> = source.skip.iter().map(String::as_str).collect();
         let disc = job.disc(from, game)?;
         let files = job.folder(game);
-        let dest = Renamed { to: &files, name: &destination };
         (job.log)("[kofmi2] Converting the European disc");
-        pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
+        convert(&disc, job, &files, &skip)?;
         (job.log)("[kofmi2] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

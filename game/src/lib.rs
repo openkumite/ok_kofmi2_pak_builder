@@ -10,7 +10,7 @@ mod party;
 mod pose;
 mod shots;
 mod ui;
-mod view;
+pub mod view;
 
 use anyhow::{Context, Result, bail, ensure};
 use fight::{Event, Fight, Mode};
@@ -39,33 +39,35 @@ const MENU: [Line; 8] = [
 const IDLE: u32 = 60 * 40;
 const LADDER: usize = 8;
 const COLUMNS: usize = 5;
+/// The disc's sheet of faces.
+const FACE: &str = "m_chr004";
 
 /// The fighters in the order of the disc's sheet of faces.
-const FACES: [usize; 38] = [
+pub const FACES: [usize; 38] = [
     0, 1, 3, 2, 4, 12, 6, 14, 8, 19, 9, 22, 10, 25, 11, 31, 13, 37, 15, 24, 7, 32, 5, 33, 27, 21, 35, 36, 16, 17, 18,
     20, 23, 26, 28, 29, 30, 34,
 ];
 
 #[derive(Deserialize)]
-struct Catalog {
+pub struct Catalog {
     pack: String,
     format: u32,
-    fighters: Vec<moves::Fighter>,
-    arenas: Vec<Arena>,
+    pub fighters: Vec<moves::Fighter>,
+    pub arenas: Vec<Arena>,
     pictures: Vec<Picture>,
     music: Vec<Song>,
     #[serde(default)]
-    effects: Effects,
+    pub effects: Effects,
     #[serde(skip)]
     art: ui::Art,
 }
 #[derive(Deserialize)]
-struct Arena {
-    id: String,
-    file: String,
+pub struct Arena {
+    pub id: String,
+    pub file: String,
     clips: Vec<ArenaClip>,
     #[serde(skip)]
-    loops: Vec<String>,
+    pub loops: Vec<String>,
 }
 #[derive(Deserialize)]
 struct ArenaClip {
@@ -76,8 +78,8 @@ struct ArenaClip {
     first: bool,
 }
 #[derive(Default, Deserialize)]
-struct Effects {
-    cells: fx::Cells,
+pub struct Effects {
+    pub cells: fx::Cells,
 }
 #[derive(Deserialize)]
 struct Picture {
@@ -85,11 +87,11 @@ struct Picture {
     file: String,
 }
 #[derive(Deserialize)]
-struct Song {
+pub struct Song {
     name: String,
-    file: String,
+    pub file: String,
     #[serde(rename = "loop")]
-    repeat: Option<[f64; 2]>,
+    pub repeat: Option<[f64; 2]>,
 }
 
 impl Catalog {
@@ -117,6 +119,38 @@ impl Catalog {
     }
     fn model(&self, p: Pick) -> &moves::Costume {
         &self.fighters[p.id].costumes[p.costume]
+    }
+    pub fn song(&self, arena: &Arena) -> Option<&Song> {
+        let name = arena.song();
+        self.music.iter().find(|s| s.name == name)
+    }
+    /// The file of a fighter's face, and where in it.
+    pub fn face(&self, fighter: usize) -> Option<(&str, [u32; 4])> {
+        let i = FACES.iter().position(|f| *f == fighter)?;
+        Some((self.picture(FACE)?, [(i % COLUMNS) as u32 * 48, (i / COLUMNS) as u32 * 32, 48, 32]))
+    }
+    /// That of the picture an arena is chosen by.
+    pub fn card(&self, arena: &Arena) -> Option<(&str, [u32; 4])> {
+        let (name, top) = arena.card()?;
+        Some((self.picture(&name)?, [0, top, 256, 128]))
+    }
+    fn picture(&self, name: &str) -> Option<&str> {
+        Some(&self.pictures.iter().find(|p| p.name == name)?.file)
+    }
+}
+impl Arena {
+    /// The number of the place; both times of day have the same.
+    fn number(&self) -> usize {
+        self.id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(1)
+    }
+    /// Both times of day share it, and the later places have none of their own.
+    fn song(&self) -> String {
+        format!("Stage{:02}", (self.number() - 1) % 16 + 1)
+    }
+    /// The name of the picture and where it begins; the later places have none.
+    fn card(&self) -> Option<(String, u32)> {
+        let n = self.number();
+        (n <= 16).then(|| (format!("m_sta0{:02x}", n + 7), if self.id.ends_with('b') { 128 } else { 0 }))
     }
 }
 
@@ -152,7 +186,7 @@ struct Session {
     track: Option<String>,
 }
 /// An arena's name; the time of day is a part of it.
-fn place(id: &str) -> String {
+pub fn place(id: &str) -> String {
     const NAMES: [&str; 16] = [
         "WAR MEMORIAL",
         "TOWER FESTIVAL",
@@ -240,11 +274,7 @@ impl Session {
             Page::Menu => "MainMenu".into(),
             Page::Select(_) | Page::Party => "PlayerSelect".into(),
             Page::Clear => "EndingTypeA".into(),
-            // both times of day of an arena share its song; the later places have none of their own
-            _ => {
-                let n: usize = data.arenas[self.stage()].id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(1);
-                format!("Stage{:02}", (n - 1) % 16 + 1)
-            }
+            _ => data.arenas[self.stage()].song(),
         };
         if self.track.as_ref() == Some(&name) {
             return;

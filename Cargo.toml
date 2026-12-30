@@ -42,6 +42,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow.workspace = true
+ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false }
 ok_kofmi2_converter = { git = "https://github.com/openkumite/ok_kofmi2_converter", branch = "main", default-features = false }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 

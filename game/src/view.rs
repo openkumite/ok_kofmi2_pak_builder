@@ -70,13 +70,16 @@ struct Point {
 }
 type Columns = [[f32; 4]; 4];
 
-struct Part {
+pub struct Part {
     id: u32,
     node: usize,
-    surface: Surface,
+    pub surface: Surface,
+    /// Which picture; none is white.
+    pub picture: Option<usize>,
     /// A mesh that moves has one for each vertex it sends; one that stays has none.
     points: Vec<Point>,
-    vertices: Vec<Vertex>,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
     skin: Option<usize>,
     /// The middle and the reach of a mesh that moves without a skeleton.
     ball: Option<(Vec3, f32)>,
@@ -90,6 +93,9 @@ fn turn(m: &Columns, v: &[f32; 4]) -> [f32; 4] {
 }
 
 impl Part {
+    pub fn moves(&self) -> bool {
+        !self.points.is_empty()
+    }
     fn points(vertices: &[model::Vertex], bones: Option<usize>) -> Result<Vec<Point>> {
         let mut out: Vec<Point> = Vec::with_capacity(vertices.len());
         for v in vertices {
@@ -137,10 +143,12 @@ impl Part {
     }
 }
 
-struct Model {
+pub struct Model {
     file: String,
     data: ModelData,
-    parts: Vec<Part>,
+    pub parts: Vec<Part>,
+    pub pictures: Vec<model::Image>,
+    /// Those the engine has.
     materials: Vec<u32>,
     skins: Vec<Vec<(usize, Mat4)>>,
     hips: usize,
@@ -148,6 +156,9 @@ struct Model {
 }
 impl Drop for Model {
     fn drop(&mut self) {
+        if self.materials.is_empty() {
+            return;
+        }
         for part in &self.parts {
             scene::mesh(part.id, 0, Surface::Scenery, false, &[], &[]);
         }
@@ -159,7 +170,31 @@ impl Drop for Model {
 
 impl Model {
     fn load(file: &str, slot: usize, loops: &[String], worn: Option<&Costume>) -> Result<Self> {
-        let bytes = read(file)?;
+        let mut this = Self::read(file, read(file)?, slot, loops, worn)?;
+        let base = slot as u32 * PER_SLOT;
+        for (id, im) in (base + 1..).zip(std::mem::take(&mut this.pictures)) {
+            this.materials.push(id);
+            ensure!(
+                scene::material(id, [im.width, im.height], Filter::Smooth, &im.rgba),
+                "Cannot load a picture of {file}"
+            );
+        }
+        // for surfaces without a picture
+        this.materials.push(base);
+        ensure!(scene::material(base, [1, 1], Filter::Sharp, &[255; 4]), "Cannot load {file}");
+        for p in &mut this.parts {
+            let texture = p.picture.map_or(base, |t| base + 1 + t as u32);
+            let indices = std::mem::take(&mut p.indices);
+            let moves = p.moves();
+            ensure!(scene::mesh(p.id, texture, p.surface, moves, &p.vertices, &indices), "Rejected mesh in {file}");
+        }
+        Ok(this)
+    }
+    /// An arena and what moves in it all the time (`Arena::loops`), for whoever draws it themselves.
+    pub fn arena(file: &str, bytes: Vec<u8>, loops: &[String]) -> Result<Self> {
+        Self::read(file, bytes, 0, loops, None)
+    }
+    fn read(file: &str, bytes: Vec<u8>, slot: usize, loops: &[String], worn: Option<&Costume>) -> Result<Self> {
         let info = Info::read(&bytes)?;
         let data = ModelData::from_glb(&bytes).map_err(|e| anyhow!("{file}: {e}"))?;
         let actor = slot != 0;
@@ -171,21 +206,19 @@ impl Model {
         let base = slot as u32 * PER_SLOT;
         let skins = info.skins(&bytes)?;
         drop(bytes);
-        let mut this =
-            Self { file: file.into(), data, parts: vec![], materials: vec![], skins, hips: 0, cloth: Cloth::default() };
+        let mut this = Self {
+            file: file.into(),
+            data,
+            parts: vec![],
+            pictures: vec![],
+            materials: vec![],
+            skins,
+            hips: 0,
+            cloth: Cloth::default(),
+        };
         let m = &mut this.data;
         let solid: Vec<_> = m.images.iter().map(|im| im.rgba.as_chunks::<4>().0.iter().all(|c| c[3] >= 250)).collect();
-        for (i, im) in m.images.drain(..).enumerate() {
-            let id = base + 1 + i as u32;
-            ensure!(
-                scene::material(id, [im.width, im.height], Filter::Smooth, &im.rgba),
-                "Cannot load a picture of {file}"
-            );
-            this.materials.push(id);
-        }
-        // for surfaces without a picture
-        ensure!(scene::material(base, [1, 1], Filter::Sharp, &[255; 4]), "Cannot load {file}");
-        this.materials.push(base);
+        this.pictures = std::mem::take(&mut m.images);
         if actor {
             let bip = |n: &model::Node| n.name.ends_with("_Bip01") || n.name.ends_with("_Bip");
             this.hips = m.nodes.iter().position(bip).with_context(|| format!("{file} has no hips"))?;
@@ -198,7 +231,6 @@ impl Model {
                 animated[ch.node] = true;
             }
         }
-        let mut lists = vec![];
         let (mut before, mut k) = (usize::MAX, 0);
         for (i, p) in m.prims.iter().enumerate() {
             let node = p.node as usize;
@@ -254,8 +286,6 @@ impl Model {
                 .collect();
             let indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
             let id = base + i as u32;
-            let texture = p.texture.map_or(base, |t| base + 1 + t as u32);
-            ensure!(scene::mesh(id, texture, surface, moves, &vertices, &indices), "Rejected mesh in {file}");
             let bones = skin.map(|k| this.skins[k].len());
             let points = if moves { Part::points(&m.vertices[lo..=hi], bones)? } else { vec![] };
             let local =
@@ -266,11 +296,11 @@ impl Model {
                 let mid = (low + places().reduce(Vec3::max).unwrap_or_default()) * 0.5;
                 (mid, places().map(|v| v.distance(mid)).fold(0., f32::max))
             });
-            lists.push(indices);
-            this.parts.push(Part { id, node, surface, points, vertices, skin, ball, local });
+            let picture = p.texture;
+            this.parts.push(Part { id, node, surface, picture, points, vertices, indices, skin, ball, local });
         }
         if !actor {
-            this.clear_ring(loops, &lists)?;
+            this.clear_ring(loops);
         }
         let m = &mut this.data;
         // what is solid from the ring outwards, so that little is painted twice;
@@ -294,45 +324,39 @@ impl Model {
     }
 
     /// Leaves out what stands in the ring: the game's program puts such props (broken walls and pillars, windmills) in their places,
-    /// in their own files they are all at the middle. `lists`: the parts' triangles.
+    /// in their own files they are all at the middle.
     /// shortcut: told by place; put them where they belong when the program's places are decoded.
-    fn clear_ring(&mut self, loops: &[String], lists: &[Vec<u32>]) -> Result<()> {
+    fn clear_ring(&mut self, loops: &[String]) {
         // Esaka's passers-by have no places either
         let mut inside: Vec<_> = self.parts.iter().map(|p| self.data.nodes[p.node].name.contains("_st16a")).collect();
         for t in [0., 0.25, 0.5, 0.75] {
             let clips = loops.iter().filter_map(|n| self.data.clips.get(n));
             let globals = pose::globals(&self.data.nodes, clips.map(|c| (c, c.duration * t)));
             let palettes = self.palettes(&globals);
-            for ((p, list), inside) in self.parts.iter_mut().zip(lists).zip(&mut inside) {
+            for (p, inside) in self.parts.iter_mut().zip(&mut inside) {
                 // these two are the arena itself, not props
                 let name = &self.data.nodes[p.node].name;
                 if *inside || name.starts_with("world") || name.starts_with("m05_") {
                     continue;
                 }
                 p.pose(&globals, &palettes);
-                *inside = list.as_chunks::<3>().0.iter().any(|t| {
-                    let [a, b, c] = t.map(|i| Vec3::from(p.vertices[i as usize].pos));
-                    // what lies on the floor is a part of it
-                    let ring = |v: Vec3| v.xz().length() < 5.5 && (0.3..3.).contains(&v.y);
-                    // points at most half a metre apart, for triangles larger than the ring
-                    let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
-                    let n = (longest * 2.).ceil().clamp(1., 60.) as usize;
-                    (0..=n).any(|i| {
-                        let at = |k: usize| k as f32 / n as f32;
-                        (0..=n - i).any(|j| ring(a + (b - a) * at(i) + (c - a) * at(j)))
-                    })
-                });
+                *inside = heaped(p.vertices.iter().map(|v| v.pos))
+                    || p.indices.as_chunks::<3>().0.iter().any(|t| {
+                        let [a, b, c] = t.map(|i| Vec3::from(p.vertices[i as usize].pos));
+                        // what lies on the floor is a part of it
+                        let ring = |v: Vec3| v.xz().length() < 5.5 && (0.3..3.).contains(&v.y);
+                        // points at most half a metre apart, for triangles larger than the ring
+                        let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                        let n = (longest * 2.).ceil().clamp(1., 60.) as usize;
+                        (0..=n).any(|i| {
+                            let at = |k: usize| k as f32 / n as f32;
+                            (0..=n - i).any(|j| ring(a + (b - a) * at(i) + (c - a) * at(j)))
+                        })
+                    });
             }
         }
         let mut inside = inside.into_iter();
-        self.parts.retain(|p| {
-            let keep = inside.next() == Some(false);
-            if !keep {
-                scene::mesh(p.id, 0, Surface::Scenery, false, &[], &[]);
-            }
-            keep
-        });
-        Ok(())
+        self.parts.retain(|_| inside.next() == Some(false));
     }
 
     fn move_parts(&mut self, globals: &[Mat4], s: &mut Scene, shown: impl Fn(&Part, &str) -> bool) -> Result<()> {
@@ -380,10 +404,19 @@ impl Model {
         })
     }
 
-    fn arena(&mut self, s: &mut Scene, clips: &[String], view: &Eye) -> Result<()> {
-        let seconds = s.tick as f32 / 60.;
+    fn playing(&self, clips: &[String], tick: u32) -> Vec<Mat4> {
+        let seconds = tick as f32 / 60.;
         let on = clips.iter().filter_map(|n| self.data.clips.get(n)).map(|c| (c, seconds % c.duration.max(1. / 60.)));
-        let globals = pose::globals(&self.data.nodes, on);
+        pose::globals(&self.data.nodes, on)
+    }
+    /// Moves what moves in an arena.
+    pub fn play(&mut self, clips: &[String], tick: u32) {
+        let globals = self.playing(clips, tick);
+        let palettes = self.palettes(&globals);
+        self.parts.iter_mut().filter(|p| p.moves()).for_each(|p| p.pose(&globals, &palettes));
+    }
+    fn show(&mut self, s: &mut Scene, clips: &[String], view: &Eye) -> Result<()> {
+        let globals = self.playing(clips, s.tick);
         // what moves (plants, flags) costs time even where nobody looks
         self.move_parts(&globals, s, |p, _| p.ball.is_none_or(|b| view.sees(globals[p.node] * p.local, b)))
     }
@@ -524,7 +557,7 @@ impl View {
         s.eye = [eye.x, up, eye.y];
         s.target = [mid.x, up + now[4] * eye.distance(mid), mid.y];
     }
-    pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
+    pub(crate) fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
         s.clip = [0.08, 1500.];
         s.background = Some([14, 16, 26]);
@@ -602,7 +635,7 @@ impl View {
         if !matches!(g.page, Page::Select(_) | Page::Menu | Page::Clear | Page::Party) {
             let arena = &data.arenas[g.stage()];
             let view = Eye::new(&s, aspect);
-            self.arena(&arena.file, &arena.loops)?.arena(&mut s, &arena.loops, &view)?;
+            self.arena(&arena.file, &arena.loops)?.show(&mut s, &arena.loops, &view)?;
         }
         if matches!(g.page, Page::Battle | Page::Gallery) {
             s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.5, around: points });
@@ -612,9 +645,22 @@ impl View {
     }
 }
 
+/// Whether all of a part lies on the floor at the middle: a piece of a broken floor, a fallen leaf. (The nearest tile in its place
+/// reaches 2.8 m.)
+fn heaped(at: impl IntoIterator<Item = [f32; 3]>) -> bool {
+    at.into_iter().all(|[x, y, z]| x.hypot(z) < 2.6 && y < 0.3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_floors_pieces_at_the_middle_are_told_from_its_tiles() {
+        assert!(heaped([[-0.4, 0., -0.5], [1.6, 0.05, 1.5]]));
+        assert!(!heaped([[0., -0.05, 0.], [2., 0., 2.]]));
+        assert!(!heaped([[-0.1, 0., 0.], [0.1, 1.4, 0.]]));
+    }
 
     #[test]
     fn the_eye_sees_what_is_before_it() {

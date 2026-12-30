@@ -293,7 +293,7 @@ impl Screen<'_> {
             let at = [left + column * 62., 86. + row * 38.5, 60., 37.];
             let on = id == who.id;
             // cells of 48 x 32
-            self.draw("m_chr004", [column * 48., row * 32., 48., 32.], at, if on { WHITE } else { GREY });
+            self.draw(crate::FACE, [column * 48., row * 32., 48., 32.], at, if on { WHITE } else { GREY });
             if on {
                 let color = if side == 0 { [255, 120, 30, 255] } else { [40, 150, 255, 255] };
                 self.out.push(Draw::Frame { at: self.rect(at), width: 2.5 * self.scale, color, round: 0. });
@@ -319,18 +319,16 @@ impl Screen<'_> {
         let w = self.wide;
         self.frame(-56., &[("m_sta003", [0., 0., 256., 32.]), ("m_sta003", [0., 32., 96., 32.])]);
         self.buttons(true);
-        let id = &data.arenas[g.arena].id;
-        let n: usize = id.get(2..4).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let arena = &data.arenas[g.arena];
+        let n = arena.number();
         self.fill([0., 330., w, 68.], [5, 6, 10, 170]);
-        if (1..=16).contains(&n) {
+        if let Some((picture, top)) = arena.card() {
             let (sheet, line) = if n <= 8 { ("m_sta006", n - 1) } else { ("m_sta007", n - 9) };
             // two of them share their line with other words
             let wide = if n == 14 || n == 16 { 128. } else { 256. };
             self.words(&[(sheet, [0., 32. * line as f32, wide, 32.])], w * 0.5, 346., 1.2);
-            let picture = format!("m_sta0{:02x}", n + 7);
-            let half = if id.ends_with('b') { 128. } else { 0. };
             self.fill([w - 238., 98., 218., 111.], [200, 204, 214, 255]);
-            self.draw(&picture, [0., half, 256., 128.], [w - 235., 101., 212., 105.], WHITE);
+            self.draw(&picture, [0., top as f32, 256., 128.], [w - 235., 101., 212., 105.], WHITE);
         } else {
             self.words(&[("m_sta007", [128., 160., 128., 32.])], w * 0.5, 346., 1.2);
         }
@@ -433,7 +431,7 @@ impl Screen<'_> {
             let at = [left + column * 62., 86. + row * 38.5, 60., 37.];
             let who: Vec<_> = (0..s.fighters).filter(|&k| p.picks[k].id == id).collect();
             let tint = if who.is_empty() { GREY } else { WHITE };
-            self.draw("m_chr004", [column * 48., row * 32., 48., 32.], at, tint);
+            self.draw(crate::FACE, [column * 48., row * 32., 48., 32.], at, tint);
             // one frame within the other when several take the same
             for (n, k) in who.into_iter().enumerate() {
                 let d = 3. * n as f32;
@@ -447,7 +445,7 @@ impl Screen<'_> {
             let pick = p.picks[i];
             if let Some(k) = FACES.iter().position(|&f| f == pick.id) {
                 let from = [(k % COLUMNS) as f32 * 48., (k / COLUMNS) as f32 * 32., 48., 32.];
-                self.draw("m_chr004", from, [x, y + 2., 105., 70.], WHITE);
+                self.draw(crate::FACE, from, [x, y + 2., 105., 70.], WHITE);
             }
             self.text(x + 116., y + 13., 0.9, Align::Left, SEATS[i], &seat(p, s.humans, i));
             if s.rule == Rule::Teams {

@@ -765,6 +765,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "kumite_pak",
+ "ok_converter_common",
  "ok_kofmi2_converter",
  "ok_pak_common",
  "serde_json",
