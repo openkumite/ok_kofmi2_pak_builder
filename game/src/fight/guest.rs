@@ -80,6 +80,14 @@ pub struct Guest {
     calls: Vec<Call>,
 }
 
+/// Hair and clothes of a guest whom another game's motion moves, kept by whoever draws them.
+pub struct Hair {
+    cloth: Cloth,
+    tick: u32,
+    /// The fight's tick and the pose of the last picture.
+    last: (u32, Vec<Mat4>),
+}
+
 /// What to draw of a fighter.
 pub struct Look {
     pub parts: Vec<Part>,
@@ -353,6 +361,37 @@ impl Guest {
             self.cloth[i].shift(Vec3::Y * self.floor);
             now.iter_mut().for_each(|m| *m = up * *m);
             self.shown[i] = now;
+        }
+    }
+    /// Hangs hair and clothes on a `pose` that is not the guest's own, a tick on whenever it or the fight has changed. `hair`: none
+    /// until then, when they go on from where they were.
+    pub fn drape(&self, hair: &mut Option<Hair>, pose: &mut [Mat4]) {
+        let d = &self.data;
+        let hair = hair.get_or_insert_with(|| Hair {
+            cloth: self.cloth[0].clone(),
+            tick: self.fight.ticks,
+            last: (0, vec![]),
+        });
+        // (while they are held the fight stands still, and who lies still does not move)
+        if hair.last.0 != self.fight.ticks || hair.last.1 != pose {
+            (hair.last, hair.tick) = ((self.fight.ticks, pose.to_vec()), hair.tick.wrapping_add(1));
+        }
+        // (what no skin is on goes along with the bone above it)
+        let mut now = self.shown[0].clone();
+        for (n, node) in d.nodes.iter().enumerate() {
+            now[n] = match (d.skin.iter().position(|s| s.0 == n), node.parent) {
+                (Some(i), _) => pose[i],
+                (None, Some(p)) => now[p] * Mat4::from_scale_rotation_translation(node.s, node.r, node.t),
+                _ => now[n],
+            };
+        }
+        let floor = Vec3::Y * self.floor;
+        now.iter_mut().for_each(|m| m.w_axis -= floor.extend(0.));
+        hair.cloth.shift(-floor);
+        hair.cloth.swing(&d.nodes, &mut now, hair.tick);
+        hair.cloth.shift(floor);
+        for (m, (n, _)) in pose.iter_mut().zip(&d.skin) {
+            *m = Mat4::from_translation(floor) * now[*n];
         }
     }
     fn joints(&self, i: usize) -> Vec<Mat4> {
@@ -961,6 +1000,20 @@ mod tests {
         let feet = [Joint::FootL, Joint::FootR].map(|j| g[0].matrices()[rig.slot(j).unwrap()].w_axis.y);
         assert!(feet.iter().all(|y| (0. ..0.45).contains(y)), "{who}: feet at {feet:?}");
         assert!(g[0].view().forward.x > 0.99 && g[1].view().forward.x < -0.99);
+        // in a pose of another game, bent forward, what hangs from them falls
+        let lean = Mat4::from_translation(Vec3::Y) * Mat4::from_rotation_z(-1.3) * Mat4::from_translation(Vec3::NEG_Y);
+        let stiff: Vec<Mat4> = g[0].matrices().iter().map(|m| lean * *m).collect();
+        let (mut hair, mut hung) = (None, vec![]);
+        for t in 0..120 {
+            // (nobody is quite still)
+            hung = stiff.iter().map(|m| Mat4::from_translation(Vec3::X * 1e-4 * (t % 2) as f32) * *m).collect();
+            g[0].drape(&mut hair, &mut hung);
+        }
+        let fell: Vec<f32> = hung.iter().zip(&stiff).map(|(a, b)| a.w_axis.y - b.w_axis.y).collect();
+        assert!(hung.iter().all(|m| m.is_finite() && m.w_axis.y > -0.1), "{who}: torn");
+        // (some of it the body holds up)
+        assert!(fell.iter().all(|y| *y < 0.25), "{who}: it rises: {fell:?}");
+        assert!(who != "Terry Bogard 0" || fell.iter().any(|y| *y < -0.05), "{who}: stiff: {fell:?}");
         // each button hits from near, and does not when it is guarded
         let mut landed = [0; 2];
         for (guard, landed) in landed.iter_mut().enumerate() {
